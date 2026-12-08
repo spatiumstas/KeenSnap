@@ -10,10 +10,9 @@ BIN_LINK="/opt/bin/keensnap"
 SCHEDULE_LINK="/opt/etc/ndm/schedule.d/99-keensnap.sh"
 
 print_message() {
-  local message=$1
-  local color=${2:-$NC}
+  local message="$1"
   local border=$(printf '%0.s-' $(seq 1 $((${#message} + 2))))
-  printf "${color}\n+${border}+\n| ${message} |\n+${border}+\n${NC}\n"
+  printf "\n+%s+\n| %s |\n+%s+\n\n" "$border" "$message" "$border"
 }
 
 mkdir -p "$KEENSNAP_DIR"
@@ -30,5 +29,5 @@ chmod 600 "$CONFIG_FILE" 2>/dev/null
 ln -sf "$SCRIPT" "$BIN_LINK"
 ln -sf "$SCHEDULE_SCRIPT" "$SCHEDULE_LINK"
 
-print_message  "Пакет установлен, для конфигурации запустите keensnap"
+print_message "Пакет установлен, для конфигурации запустите keensnap"
 exit 0

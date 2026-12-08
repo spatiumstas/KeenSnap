@@ -8,17 +8,14 @@ NC='\033[0m'
 USERNAME="spatiumstas"
 REPO="keensnap"
 SCRIPT="keensnap.sh"
-BRANCH="main"
-TMP_DIR="/tmp"
-OPT_DIR="/opt"
-STORAGE_DIR="/storage"
 KEENSNAP_DIR="/opt/root/KeenSnap"
 SNAPD="keensnap-init"
-PATH_SCHEDULE="/opt/etc/ndm/schedule.d/99-keensnap.sh"
-KEENSNAP_REPO_FILE="/opt/etc/opkg/keensnap.conf"
 SCRIPT_VERSION=""
 KEENSNAP_USERAGENT="KeenSnap/$SCRIPT_VERSION"
 RCI_URL="http://127.0.0.1:79/rci"
+DEVICE_NAME=""
+DEVICE_HW_ID=""
+DEVICE_FW_VERSION=""
 
 print_menu() {
   printf "\033c"
@@ -35,7 +32,7 @@ EOF
   current_drive=$(get_config_value "SELECTED_DRIVE")
   current_upload_methods=$(get_config_value "UPLOAD_METHOD")
   current_backup_content=$(get_backup_content)
-  printf "${CYAN}Модель:         ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version)"
+  printf "${CYAN}Модель:         ${NC}%s\n" "${DEVICE_NAME} (${DEVICE_HW_ID}) | ${DEVICE_FW_VERSION}"
   if [ -n "$current_drive" ]; then
     printf "${CYAN}Накопитель:     ${NC}%s\n" "$current_drive"
   fi
@@ -50,7 +47,7 @@ EOF
   echo "2. Параметры"
   echo "3. Показать конфиг"
   echo "4. Показать логи"
-  printf "\n99. Обновить скрипт\n"  
+  printf "\n99. Обновить скрипт\n"
   echo "00. Выход"
   echo ""
 }
@@ -84,18 +81,18 @@ main_menu() {
 }
 
 print_message() {
-  message="$1"
-  color="${2:-$NC}"
+  local message="$1"
+  local color="${2:-$NC}"
+  local border
   border=$(printf '%0.s-' $(seq 1 $((${#message} + 2))))
-  printf "${color}\n+${border}+\n| ${message} |\n+${border}+\n${NC}\n"
+  printf "${color}\n+%s+\n| %s |\n+%s+\n${NC}\n" "$border" "$message" "$border"
   sleep 2
 }
 
 exit_function() {
   echo ""
   read -n 1 -s -r -p "Для возврата нажмите любую клавишу..."
-  pkill -P $$ 2>/dev/null
-  exec "$KEENSNAP_DIR/$SCRIPT"
+  echo ""
 }
 
 rci_curl() {
@@ -118,16 +115,17 @@ ndmc_cli() {
   ndmc -c "$@"
 }
 
-get_device() {
-  rci_request "show/version" | grep -o '"device": "[^"]*"' | cut -d'"' -f4 2>/dev/null
-}
-
-get_fw_version() {
-  rci_request "show/version" | grep -o '"release": "[^"]*"' | cut -d'"' -f4 2>/dev/null
-}
-
-get_hw_id() {
-  rci_request "show/version" | grep -o '"hw_id": "[^"]*"' | cut -d'"' -f4 2>/dev/null
+load_device_info() {
+  local version_output parsed
+  DEVICE_NAME=""
+  DEVICE_HW_ID=""
+  DEVICE_FW_VERSION=""
+  version_output=$(rci_request "show/version" 2>/dev/null)
+  [ -n "$version_output" ] || return 0
+  parsed=$(printf '%s\n' "$version_output" | jq -r '[.device // "", .hw_id // "", .release // ""] | @tsv' 2>/dev/null)
+  IFS=$(printf '\t') read -r DEVICE_NAME DEVICE_HW_ID DEVICE_FW_VERSION <<EOF
+$parsed
+EOF
 }
 
 get_backup_content() {
@@ -151,12 +149,17 @@ get_backup_content() {
   [ -n "$selected" ] && echo "$selected"
 }
 
+normalize_upload_methods() {
+  printf '%s\n' "$1" | tr ',' ' ' | tr ' ' '\n' | sed '/^$/d' | awk '!seen[$0]++'
+}
+
 select_schedule() {
   local message="$1"
   local index=1
   local schedule_count=0
   local schedule_output
   local parsed_schedules
+  local name desc choice
   packages_checker "jq" || return 1
 
   schedule_output=$(rci_request "show/sc/schedule")
@@ -191,9 +194,16 @@ EOF
   fi
   echo "00. Назад"
   echo ""
-  read -p "$message " choice
-  choice=$(echo "$choice" | tr -d ' \n\r')
+  read -r -p "$message " choice || return 1
+  choice=$(printf '%s' "$choice" | tr -d ' \n\r')
   [ "$choice" = "00" ] && return 1
+
+  case "$choice" in
+    ''|*[!0-9]*)
+      print_message "Неверный выбор" "$RED"
+      return 1
+      ;;
+  esac
 
   if [ "$choice" -lt 1 ] || [ "$choice" -gt "$schedule_count" ]; then
     print_message "Неверный выбор" "$RED"
@@ -211,7 +221,34 @@ get_config_raw() {
 
 get_config_value() {
   local key="$1"
-  get_config_raw "$key" | sed 's/^"//;s/"$//'
+  local raw
+  raw=$(get_config_raw "$key")
+  case "$raw" in
+    \"*\")
+      raw=${raw#\"}
+      raw=${raw%\"}
+      printf '%s\n' "$raw" | awk '{
+        out = ""
+        len = length($0)
+        for (i = 1; i <= len; i++) {
+          c = substr($0, i, 1)
+          if (c == "\\" && i < len) {
+            n = substr($0, i + 1, 1)
+            if (n == "\\" || n == "\"" || n == "$" || n == "`") {
+              out = out n
+              i++
+              continue
+            }
+          }
+          out = out c
+        }
+        print out
+      }'
+      ;;
+    *)
+      printf '%s\n' "$raw"
+      ;;
+  esac
 }
 
 get_config_bool() {
@@ -225,49 +262,93 @@ get_config_bool() {
   esac
 }
 
-get_config_number() {
-  local key="$1"
-  local default="$2"
-  local value
-  value=$(get_config_raw "$key")
-  if echo "$value" | grep -Eq '^[0-9]+$'; then
-    echo "$value"
-  else
-    echo "$default"
-  fi
+escape_config_value() {
+  printf '%s\n' "$1" | awk '{
+    out = ""
+    len = length($0)
+    for (i = 1; i <= len; i++) {
+      c = substr($0, i, 1)
+      if (c == "\\" || c == "\"" || c == "$" || c == "`") {
+        out = out "\\" c
+      } else {
+        out = out c
+      }
+    }
+    print out
+  }'
 }
 
-append_config_line() {
-  local line="$1"
+set_config_raw() {
+  local key="$1"
+  local raw_value="$2"
+  local tmp_file
+
   [ -f "$CONFIG_FILE" ] || : >"$CONFIG_FILE"
+  tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
 
-  if [ -s "$CONFIG_FILE" ]; then
-    local last_char
-    last_char=$(tail -c 1 "$CONFIG_FILE" 2>/dev/null)
-    [ -n "$last_char" ] && printf '\n' >>"$CONFIG_FILE"
+  if CFG_KEY="$key" CFG_VAL="$raw_value" awk '
+    BEGIN {
+      key = ENVIRON["CFG_KEY"]
+      val = ENVIRON["CFG_VAL"]
+      prefix = key "="
+      plen = length(prefix)
+      updated = 0
+    }
+    {
+      sub(/\r$/, "")
+      if (!updated && substr($0, 1, plen) == prefix) {
+        print prefix val
+        updated = 1
+      } else {
+        print $0
+      }
+    }
+    END {
+      if (!updated) {
+        print prefix val
+      }
+    }
+  ' "$CONFIG_FILE" >"$tmp_file"; then
+    chmod 600 "$tmp_file" 2>/dev/null
+    mv -f "$tmp_file" "$CONFIG_FILE"
+  else
+    rm -f "$tmp_file"
+    return 1
   fi
-
-  printf '%s\n' "$line" >>"$CONFIG_FILE"
 }
 
 set_config_value() {
   local key="$1"
-  local value="$2"
-  if grep -q "^$key=" "$CONFIG_FILE" 2>/dev/null; then
-    sed -i "s|^$key=.*|$key=\"$value\"|" "$CONFIG_FILE"
-  else
-    append_config_line "$key=\"$value\""
-  fi
+  local escaped
+  escaped=$(escape_config_value "$2")
+  set_config_raw "$key" "\"$escaped\""
 }
 
 set_config_number() {
-  local key="$1"
-  local value="$2"
-  if grep -q "^$key=" "$CONFIG_FILE" 2>/dev/null; then
-    sed -i "s|^$key=.*|$key=$value|" "$CONFIG_FILE"
-  else
-    append_config_line "$key=$value"
+  set_config_raw "$1" "$2"
+}
+
+set_config_bool() {
+  set_config_raw "$1" "$2"
+}
+
+prompt_config_value() {
+  local prompt_text="$1"
+  local current_value="$2"
+  local allow_back="${3:-1}"
+  local input
+
+  PROMPT_RESULT="$current_value"
+  read -r -p "$prompt_text (Enter = оставить, '-' = очистить): " input || return 1
+  if [ "$allow_back" = "1" ] && [ "$input" = "00" ]; then
+    return 1
   fi
+  if [ "$input" = "-" ]; then
+    PROMPT_RESULT=""
+  elif [ -n "$input" ]; then
+    PROMPT_RESULT="$input"
+  fi
+  return 0
 }
 
 format_size() {
@@ -294,34 +375,20 @@ setup_config() {
   fi
 
   dos2unix "$CONFIG_FILE" >/dev/null 2>&1
+  chmod 600 "$CONFIG_FILE" 2>/dev/null
 }
 
 toggle_boolean_option() {
   local key="$1"
-  current_value=$(get_config_raw "$key")
-
-  case "$current_value" in
-    true | false) ;;
-    *) current_value="false" ;;
-  esac
-
-  if [ "$current_value" = "true" ]; then
-    if grep -q "^$key=" "$CONFIG_FILE" 2>/dev/null; then
-      sed -i "s/^$key=.*/$key=false/" "$CONFIG_FILE"
-    else
-      append_config_line "$key=false"
-    fi
+  if [ "$(get_config_bool "$key" "false")" = "true" ]; then
+    set_config_bool "$key" "false"
   else
-    if grep -q "^$key=" "$CONFIG_FILE" 2>/dev/null; then
-      sed -i "s/^$key=.*/$key=true/" "$CONFIG_FILE"
-    else
-      append_config_line "$key=true"
-    fi
+    set_config_bool "$key" "true"
   fi
 }
 
 show_config() {
-  check_config
+  check_config || return 1
   printf "${GREEN}"
   cat "$CONFIG_FILE"
   printf "${NC}\n"
@@ -329,9 +396,12 @@ show_config() {
 }
 
 show_logs() {
-  check_config
-  if [ -f "/opt/var/log/keensnap.log" ]; then
-    cat "/opt/var/log/keensnap.log"
+  check_config || return 1
+  local log_file
+  log_file=$(get_config_value "LOG_FILE")
+  [ -z "$log_file" ] && log_file="/opt/var/log/keensnap.log"
+  if [ -f "$log_file" ]; then
+    cat "$log_file"
   else
     echo "Лог-файл пока не создан"
   fi
@@ -339,7 +409,8 @@ show_logs() {
 }
 
 setup_upload_method() {
-  check_config
+  check_config || return 1
+  local upload_choice choice selected_methods has_none has_method invalid
   while true; do
     printf "\033c"
     printf "Текущий способ: %s\n\n" "$(get_config_value "UPLOAD_METHOD")"
@@ -350,157 +421,103 @@ setup_upload_method() {
     echo "3. WebDAV"
     echo "00. Назад"
     echo ""
-    read -p "Выбор: " upload_choice
+    read -r -p "Выбор: " upload_choice || return 0
     [ -z "$upload_choice" ] && return 0
     [ "$upload_choice" = "00" ] && return 0
 
-    local selected_methods=""
+    selected_methods=""
+    has_none=0
+    has_method=0
+    invalid=0
     for choice in $upload_choice; do
       case "$choice" in
-        0) selected_methods="$selected_methods" ;;
-        1) selected_methods="$selected_methods Telegram" ;;
-        2) selected_methods="$selected_methods GDrive" ;;
-        3) selected_methods="$selected_methods WebDAV" ;;
+        0) has_none=1 ;;
+        1) selected_methods="$selected_methods Telegram"; has_method=1 ;;
+        2) selected_methods="$selected_methods GDrive"; has_method=1 ;;
+        3) selected_methods="$selected_methods WebDAV"; has_method=1 ;;
+        *) invalid=1 ;;
       esac
     done
 
-    selected_methods=$(echo "$selected_methods" | tr ' ' '\n' | sed '/^$/d' | awk '!seen[$0]++ { if (out) out=out","$0; else out=$0 } END { print out }')
-    [ -z "$selected_methods" ] && selected_methods="$current_method"
+    if [ "$invalid" -eq 1 ] || { [ "$has_none" -eq 1 ] && [ "$has_method" -eq 1 ]; }; then
+      echo "Неверный выбор"
+      sleep 1
+      continue
+    fi
+
+    if [ "$has_none" -eq 1 ]; then
+      selected_methods=""
+    else
+      selected_methods=$(normalize_upload_methods "$selected_methods" | awk '{ out = (out ? out "," : "") $0 } END { print out }')
+    fi
     set_config_value "UPLOAD_METHOD" "$selected_methods"
-    UPLOAD_METHOD="$selected_methods"
-    dos2unix "$CONFIG_FILE"
   done
 }
 
 setup_telegram_settings() {
-  check_config
-  current_token=$(get_config_value "BOT_TOKEN")
-  current_chat=$(get_config_value "CHAT_ID")
-  current_proxy_interface=$(get_config_value "PROXY_INTERFACE")
-  current_proxy_url=$(get_config_value "TG_PROXY")
+  check_config || return 1
+  local current_token current_chat current_proxy_interface current_proxy_url
   echo "00. Назад"
 
-  read -p "BOT_TOKEN (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    current_token=""
-  elif [ -n "$value" ]; then
-    current_token="$value"
-  fi
+  prompt_config_value "BOT_TOKEN" "$(get_config_value "BOT_TOKEN")" || return 0
+  current_token="$PROMPT_RESULT"
 
-  read -p "CHAT_ID (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    current_chat=""
-  elif [ -n "$value" ]; then
-    current_chat="$value"
-  fi
+  prompt_config_value "CHAT_ID" "$(get_config_value "CHAT_ID")" || return 0
+  current_chat="$PROMPT_RESULT"
 
-  read -p "PROXY_INTERFACE (например nwg0, Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    current_proxy_interface=""
-  elif [ -n "$value" ]; then
-    current_proxy_interface="$value"
-  fi
+  prompt_config_value "PROXY_INTERFACE (например nwg0)" "$(get_config_value "PROXY_INTERFACE")" || return 0
+  current_proxy_interface="$PROMPT_RESULT"
 
-  read -p "TG_PROXY URL (например socks5://127.0.0.1:1080, Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    current_proxy_url=""
-  elif [ -n "$value" ]; then
-    current_proxy_url="$value"
-  fi
+  prompt_config_value "TG_PROXY URL (например socks5://127.0.0.1:1080)" "$(get_config_value "TG_PROXY")" || return 0
+  current_proxy_url="$PROMPT_RESULT"
 
   set_config_value "BOT_TOKEN" "$current_token"
   set_config_value "CHAT_ID" "$current_chat"
   set_config_value "PROXY_INTERFACE" "$current_proxy_interface"
   set_config_value "TG_PROXY" "$current_proxy_url"
-  dos2unix "$CONFIG_FILE"
   print_message "Параметры Telegram обновлены" "$GREEN"
 }
 
 setup_google_drive_settings() {
-  check_config
-  gd_id=$(get_config_value "GD_CLIENT_ID")
-  gd_secret=$(get_config_value "GD_CLIENT_SECRET")
-  gd_refresh=$(get_config_value "GD_REFRESH_TOKEN")
-  gd_folder=$(get_config_value "GD_FOLDER_ID")
+  check_config || return 1
+  local gd_id gd_secret gd_refresh gd_folder
   echo "00. Назад"
 
-  read -p "GD_CLIENT_ID (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    gd_id=""
-  elif [ -n "$value" ]; then
-    gd_id="$value"
-  fi
+  prompt_config_value "GD_CLIENT_ID" "$(get_config_value "GD_CLIENT_ID")" || return 0
+  gd_id="$PROMPT_RESULT"
 
-  read -p "GD_CLIENT_SECRET (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    gd_secret=""
-  elif [ -n "$value" ]; then
-    gd_secret="$value"
-  fi
+  prompt_config_value "GD_CLIENT_SECRET" "$(get_config_value "GD_CLIENT_SECRET")" || return 0
+  gd_secret="$PROMPT_RESULT"
 
-  read -p "GD_REFRESH_TOKEN (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    gd_refresh=""
-  elif [ -n "$value" ]; then
-    gd_refresh="$value"
-  fi
+  prompt_config_value "GD_REFRESH_TOKEN" "$(get_config_value "GD_REFRESH_TOKEN")" || return 0
+  gd_refresh="$PROMPT_RESULT"
 
-  read -p "GD_FOLDER_ID (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    gd_folder=""
-  elif [ -n "$value" ]; then
-    gd_folder="$value"
-  fi
+  prompt_config_value "GD_FOLDER_ID" "$(get_config_value "GD_FOLDER_ID")" || return 0
+  gd_folder="$PROMPT_RESULT"
 
   set_config_value "GD_CLIENT_ID" "$gd_id"
   set_config_value "GD_CLIENT_SECRET" "$gd_secret"
   set_config_value "GD_REFRESH_TOKEN" "$gd_refresh"
   set_config_value "GD_FOLDER_ID" "$gd_folder"
-  dos2unix "$CONFIG_FILE"
   print_message "Параметры Google Drive обновлены" "$GREEN"
 }
 
 setup_webdav_settings() {
-  check_config
-  wd_url=$(get_config_value "WD_URL")
-  wd_username=$(get_config_value "WD_USERNAME")
-  wd_password=$(get_config_value "WD_PASSWORD")
+  check_config || return 1
+  local wd_url wd_username wd_password wd_insecure value
   wd_insecure=$(get_config_bool "WD_INSECURE" "false")
   echo "00. Назад"
 
-  read -p "WD_URL (полный путь, Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    wd_url=""
-  elif [ -n "$value" ]; then
-    wd_url="$value"
-  fi
+  prompt_config_value "WD_URL (полный путь)" "$(get_config_value "WD_URL")" || return 0
+  wd_url="$PROMPT_RESULT"
 
-  read -p "WD_USERNAME (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    wd_username=""
-  elif [ -n "$value" ]; then
-    wd_username="$value"
-  fi
+  prompt_config_value "WD_USERNAME" "$(get_config_value "WD_USERNAME")" || return 0
+  wd_username="$PROMPT_RESULT"
 
-  read -p "WD_PASSWORD (Enter = оставить, '-' = очистить): " value
-  [ "$value" = "00" ] && return 0
-  if [ "$value" = "-" ]; then
-    wd_password=""
-  elif [ -n "$value" ]; then
-    wd_password="$value"
-  fi
+  prompt_config_value "WD_PASSWORD" "$(get_config_value "WD_PASSWORD")" || return 0
+  wd_password="$PROMPT_RESULT"
 
-  read -p "WD_INSECURE (true/false, Enter = оставить): " value
+  read -r -p "WD_INSECURE (true/false, Enter = оставить): " value || return 0
   [ "$value" = "00" ] && return 0
   if [ -n "$value" ]; then
     case "$value" in
@@ -512,17 +529,68 @@ setup_webdav_settings() {
   set_config_value "WD_URL" "$wd_url"
   set_config_value "WD_USERNAME" "$wd_username"
   set_config_value "WD_PASSWORD" "$wd_password"
-  if grep -q "^WD_INSECURE=" "$CONFIG_FILE" 2>/dev/null; then
-    sed -i "s|^WD_INSECURE=.*|WD_INSECURE=$wd_insecure|" "$CONFIG_FILE"
-  else
-    append_config_line "WD_INSECURE=$wd_insecure"
-  fi
-  dos2unix "$CONFIG_FILE"
+  set_config_bool "WD_INSECURE" "$wd_insecure"
   print_message "Параметры WebDAV обновлены" "$GREEN"
 }
 
+setup_rci_token() {
+  local token="" answer response
+  echo ""
+  if [ -z "$(get_config_value "RCI_TOKEN")" ]; then
+    read -r -p "Сгенерировать RCI токен автоматически? (y/n): " answer || return 1
+    case "$answer" in
+      y|Y)
+        if response=$(ndmc_cli "authentication token generate KeenSnap" 2>/dev/null); then
+          token=$(printf '%s\n' "$response" | awk '
+            { sub(/\r$/, "") }
+            $1 == "value:" {
+              if (NF > 1) { print $2; exit }
+              pending = 1
+              next
+            }
+            pending && NF { print $1; exit }
+          ')
+        fi
+        if [ -z "$token" ]; then
+          print_message "Не удалось сгенерировать RCI токен. Введите его вручную." "$RED"
+        fi
+        ;;
+    esac
+  fi
+
+  if [ -z "$token" ]; then
+    read -r -p "Введите RCI токен (Enter = оставить, '-' = очистить): " token || return 1
+  fi
+  case "$token" in
+    "") return 0 ;;
+    -)
+      set_config_value "RCI_TOKEN" "" || return 1
+      load_device_info
+      return 0
+      ;;
+    *[!A-Za-z0-9._~+/=-]*)
+      print_message "Недопустимые символы в RCI токене. Настройки не изменены." "$RED"
+      return 1
+      ;;
+  esac
+
+  if ! curl -A "$KEENSNAP_USERAGENT" --noproxy '*' --connect-timeout 3 --max-time 10 \
+    -fsS -o /dev/null -H "Accept: application/json" -H "X-Ndma-Tkn: $token" \
+    "$RCI_URL/whoami"; then
+    print_message "RCI токен недействителен или RCI недоступен. Настройки не изменены." "$RED"
+    return 1
+  fi
+  if ! set_config_value "RCI_TOKEN" "$token"; then
+    print_message "Не удалось сохранить RCI токен в конфигурацию." "$RED"
+    return 1
+  fi
+  load_device_info
+  print_message "RCI токен проверен и сохранён" "$GREEN"
+}
+
 setup_runtime_settings() {
-  check_config
+  check_config || return 1
+  local retain_days auto_update delete_archive setting_choice value
   while true; do
     printf "\033c"
     printf "Параметры:\n\n"
@@ -537,14 +605,14 @@ setup_runtime_settings() {
     printf "5. ENTWARE_EXCLUDE=%s\n" "$(get_config_value "ENTWARE_EXCLUDE")"
     printf "6. RCI_TOKEN=%s\n" "$(get_config_value "RCI_TOKEN")"
     printf "00. Назад\n\n"
-    read -p "Выберите параметр: " setting_choice
+    read -r -p "Выберите параметр: " setting_choice || return 0
 
     case "$setting_choice" in
       00) return 0 ;;
       1) toggle_boolean_option "AUTO_UPDATE" ;;
       2)
         echo ""
-        read -p "Введите число дней хранения архивов (0 - отключить): " value
+        read -r -p "Введите число дней хранения архивов (0 - отключить): " value
         if echo "$value" | grep -Eq '^[0-9]+$'; then
           set_config_number "RETAIN_ARCHIVES_DAYS" "$value"
         fi
@@ -552,40 +620,25 @@ setup_runtime_settings() {
       3) toggle_boolean_option "DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" ;;
       4)
         echo ""
-        read -p "Введите пароль для архива (Enter = оставить, '-' = очистить): " value
-        if [ "$value" = "-" ]; then
-          set_config_value "ARCHIVE_PASSWORD" ""
-        elif [ -n "$value" ]; then
-          set_config_value "ARCHIVE_PASSWORD" "$value"
+        if prompt_config_value "Введите пароль для архива" "$(get_config_value "ARCHIVE_PASSWORD")" 0; then
+          set_config_value "ARCHIVE_PASSWORD" "$PROMPT_RESULT"
         fi
         ;;
       5)
         echo ""
-        read -p "Введите список директорий для исключения бэкапа (через пробел, например '/bin /var/log', Enter = оставить, '-' = очистить): " value
-        if [ "$value" = "-" ]; then
-          set_config_value "ENTWARE_EXCLUDE" ""
-        elif [ -n "$value" ]; then
-          set_config_value "ENTWARE_EXCLUDE" "$value"
+        if prompt_config_value "Введите список директорий для исключения бэкапа (через пробел, например '/bin /var/log')" "$(get_config_value "ENTWARE_EXCLUDE")" 0; then
+          set_config_value "ENTWARE_EXCLUDE" "$PROMPT_RESULT"
         fi
         ;;
-      6)
-        echo ""
-        read -p "Введите RCI токен ( Enter = оставить, '-' = очистить): " value
-        if [ "$value" = "-" ]; then
-          set_config_value "RCI_TOKEN" ""
-        elif [ -n "$value" ]; then
-          set_config_value "RCI_TOKEN" "$value"
-        fi
-        ;;
+      6) setup_rci_token ;;
       *) echo "Неверный выбор"; sleep 1 ;;
     esac
-
-    dos2unix "$CONFIG_FILE"
   done
 }
 
 setup_backup_content() {
-  check_config
+  check_config || return 1
+  local backup_choice
   while true; do
     printf "\033c"
     printf "Состав бэкапа:\n\n"
@@ -596,7 +649,7 @@ setup_backup_content() {
     echo "5. BACKUP_ENTWARE=$(get_config_bool "BACKUP_ENTWARE" "false")"
     echo "6. BACKUP_WG_PRIVATE_KEY=$(get_config_bool "BACKUP_WG_PRIVATE_KEY" "false")"
     printf "00. Назад\n\n"
-    read -p "Выберите параметр для переключения: " backup_choice
+    read -r -p "Выберите параметр для переключения: " backup_choice || return 0
     echo ""
 
     case "$backup_choice" in
@@ -607,42 +660,34 @@ setup_backup_content() {
       5) toggle_boolean_option "BACKUP_ENTWARE" ;;
       6) toggle_boolean_option "BACKUP_WG_PRIVATE_KEY" ;;
       00) break ;;
-      *) echo "Неверный выбор" ;;
+      *) echo "Неверный выбор"; sleep 1 ;;
     esac
-    dos2unix "$CONFIG_FILE"
   done
 }
 
 setup_schedule_menu() {
-  check_config
+  check_config || return 1
+  local choice
   while true; do
     printf "\033c"
     printf "Параметры расписания и накопителя:\n\n"
     printf "1. Расписание: %s\n" "$(get_config_value "SCHEDULE_NAME")"
     printf "2. Накопитель: %s\n" "$(get_config_value "SELECTED_DRIVE")"
     printf "00. Назад\n\n"
-    read -p "Выберите параметр: " choice
+    read -r -p "Выберите параметр: " choice || return 0
     echo ""
     case "$choice" in
       00)
         return 0
         ;;
       1)
-        if ! select_schedule "Выберите номер расписания:"; then
-          :
-        else
-          if [ -n "$SCHEDULE_SELECTED" ]; then
-            sed -i "s|^SCHEDULE_NAME=.*|SCHEDULE_NAME=\"$SCHEDULE_SELECTED\"|" "$CONFIG_FILE"
-            dos2unix "$CONFIG_FILE"
-          fi
+        if select_schedule "Выберите номер расписания:" && [ -n "$SCHEDULE_SELECTED" ]; then
+          set_config_value "SCHEDULE_NAME" "$SCHEDULE_SELECTED"
         fi
         ;;
       2)
-        if ! select_drive "Выберите накопитель для бэкапа:"; then
-          :
-        else
-          sed -i "s|^SELECTED_DRIVE=.*|SELECTED_DRIVE=\"$selected_drive\"|" "$CONFIG_FILE"
-          dos2unix "$CONFIG_FILE"
+        if select_drive "Выберите накопитель для бэкапа:" && [ -n "$selected_drive" ]; then
+          set_config_value "SELECTED_DRIVE" "$selected_drive"
         fi
         ;;
       *) echo "Неверный выбор"; sleep 1 ;;
@@ -651,7 +696,8 @@ setup_schedule_menu() {
 }
 
 settings_menu() {
-  check_config
+  check_config || return 1
+  local action
   while true; do
     printf "\033c"
     printf "Параметры KeenSnap:\n\n"
@@ -664,7 +710,7 @@ settings_menu() {
     echo "7. Автоудаление, обновления, пароль, токен"
     echo "00. Назад"
     echo ""
-    read -p "Выберите действие: " action
+    read -r -p "Выберите действие: " action || return 0
     echo ""
     case "$action" in
       1) setup_schedule_menu ;;
@@ -683,7 +729,7 @@ settings_menu() {
 check_config() {
   if [ ! -f "$CONFIG_FILE" ]; then
     print_message "Не выполнена начальная конфигурация" "$RED"
-    exit_function
+    return 1
   fi
 }
 
@@ -696,6 +742,7 @@ select_drive() {
   local message="$1"
   local media_output parsed_output
   local uuid display_name fstype total_bytes free_bytes used_bytes drive_root
+  local choice folders_list folder folder_count fname folder_choice
 
   if ! packages_checker "jq"; then
     print_message "Не удалось установить jq" "$RED"
@@ -710,8 +757,6 @@ select_drive() {
     print_message "Не удалось получить список накопителей" "$RED"
     return 1
   fi
-
-  echo "0. Оперативная память (может не хватить места)"
   echo "1. Встроенное хранилище"
 
   if ! parsed_output=$(printf '%s\n' "$media_output" | jq -r '
@@ -755,46 +800,55 @@ $uuid"
 $parsed_output
 EOF
   printf "00. Назад\n\n"
-  read -p "$message " choice
-  choice=$(echo "$choice" | tr -d ' \n\r')
+  read -r -p "$message " choice || return 1
+  choice=$(printf '%s' "$choice" | tr -d ' \n\r')
   if [ "$choice" = "00" ]; then
     return 1
-  elif [ "$choice" = "0" ]; then
-    selected_drive="/tmp"
   elif [ "$choice" = "1" ]; then
     selected_drive="/storage"
   else
-      selected_drive=$(printf '%s\n' "$uuids" | sed -n "$((choice - 1))p")
-      if [ -z "$selected_drive" ]; then
+    case "$choice" in
+      ''|*[!0-9]*)
         print_message "Неверный выбор" "$RED"
         return 1
-      fi
-      selected_drive="/tmp/mnt/$selected_drive"
-      drive_root="$selected_drive"
+        ;;
+    esac
+    if [ "$choice" -lt 2 ]; then
+      print_message "Неверный выбор" "$RED"
+      return 1
+    fi
+    selected_drive=$(printf '%s\n' "$uuids" | sed -n "$((choice - 1))p")
+    if [ -z "$selected_drive" ]; then
+      print_message "Неверный выбор" "$RED"
+      return 1
+    fi
+    selected_drive="/tmp/mnt/$selected_drive"
+    drive_root="$selected_drive"
 
     while true; do
       echo ""
       echo "Содержимое $selected_drive:"
-      folders_list=$(find "$selected_drive" -maxdepth 1 -type d 2>/dev/null | grep -v "^$selected_drive$" | grep -v '/\\.' | grep -vE '/[А-Яа-яЁё]' | sort)
-      set -- $folders_list
-      folder_count=$#
-      if [ $folder_count -eq 0 ]; then
+      folders_list=$(find "$selected_drive" -maxdepth 1 -type d 2>/dev/null | grep -Fxv "$selected_drive" | grep -v '/\.' | grep -vE '/[А-Яа-яЁё]' | sort)
+      folder_count=0
+      if [ -z "$folders_list" ]; then
         printf "${RED}Директория пустая ${NC}\n"
       else
-        i=1
-        for folder in "$@"; do
+        while IFS= read -r folder; do
+          [ -z "$folder" ] && continue
+          folder_count=$((folder_count + 1))
           fname="${folder##*/}"
-          echo "$i. $fname"
-          i=$((i + 1))
-        done
+          echo "$folder_count. $fname"
+        done <<EOF
+$folders_list
+EOF
       fi
-      read -p "Выберите папку, 0 — выбрать текущую, 00 — уровень назад: " folder_choice
+      read -r -p "Выберите папку, 0 — выбрать текущую, 00 — уровень назад: " folder_choice || return 1
       if [ -z "$folder_choice" ] || [ "$folder_choice" = "0" ]; then
         break
-      elif echo "$folder_choice" | grep -Eq '^[0-9]+$' && [ "$folder_choice" -ge 1 ] && [ "$folder_choice" -le "$folder_count" ]; then
-        selected_drive=$(printf '%s\n' "$@" | sed -n "${folder_choice}p")
       elif [ "$folder_choice" = "00" ] && [ "$selected_drive" != "$drive_root" ]; then
         selected_drive=$(dirname "$selected_drive")
+      elif echo "$folder_choice" | grep -Eq '^[0-9]+$' && [ "$folder_choice" -ge 1 ] && [ "$folder_choice" -le "$folder_count" ]; then
+        selected_drive=$(printf '%s\n' "$folders_list" | sed -n "${folder_choice}p")
       else
         echo "Неверный выбор. Попробуйте снова."
       fi
@@ -803,14 +857,15 @@ EOF
 }
 
 packages_checker() {
-  local missing=""
+  local installed missing="" pkg
+  installed=$(opkg list-installed 2>/dev/null)
   for pkg in "$@"; do
-    if ! opkg list-installed | grep -q "^$pkg"; then
+    if ! printf '%s\n' "$installed" | grep -q "^${pkg} - "; then
       missing="$missing $pkg"
     fi
   done
   if [ -n "$missing" ]; then
-    opkg update && opkg install $missing
+    opkg update && opkg install $missing || return 1
     echo ""
   fi
 }
@@ -837,13 +892,16 @@ script_update() {
 }
 
 cleanup() {
+  local rc=$?
+  trap - HUP INT TERM EXIT
   pkill -P $$ 2>/dev/null
-  exit 0
+  exit "$rc"
 }
 
 if [ "$1" = "script_update" ]; then
   script_update "$2"
 else
   setup_config
+  load_device_info
   main_menu
 fi

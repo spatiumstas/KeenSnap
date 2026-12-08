@@ -2,17 +2,64 @@ name: Build and Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version'
+        required: true
+        type: string
+      skip_publish:
+        description: 'Skip publishing the release'
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-${{ inputs.version }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-package:
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Validate version and target tag
+        id: validate
+        uses: actions/github-script@v9
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+        with:
+          script: |
+            const version = process.env.PACKAGE_VERSION.trim();
+            const tagCommit = async (tag) => {
+              const { data: ref } = await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
+              let object = ref.object;
+              for (let depth = 0; object.type === 'tag' && depth < 5; depth++) {
+                ({ data: { object } } = await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha }));
+              }
+              if (object.type !== 'commit') throw new Error(`Tag ${tag} does not resolve to a commit`);
+              return object.sha;
+            };
+            if (!/^[0-9]+\.[0-9]+(?:\.[0-9]+)?$/.test(version)) {
+              throw new Error('Use version X.Y or X.Y.Z');
+            }
+            const tag = version;
+            try {
+              if (await tagCommit(tag) !== context.sha) {
+                throw new Error(`Tag ${tag} points to another commit; select that tag or use a new version`);
+              }
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            core.setOutput('version', version);
+            core.setOutput('tag', tag);
 
       - name: Install build tools
         run: |
@@ -20,24 +67,29 @@ jobs:
           sudo apt-get install -y dos2unix
 
       - name: Build package
-        run: make keensnap-ipk
+        env:
+          PKG_VERSION: ${{ steps.validate.outputs.version }}
+        run: make keensnap-ipk PKG_VERSION="$PKG_VERSION"
 
       - name: Upload files
         uses: actions/upload-artifact@v7
         with:
-          name: keensnap
+          name: keensnap-${{ steps.validate.outputs.tag }}
           path: ./out/keensnap_*.ipk
           if-no-files-found: error
 
       - name: Summary
         run: |
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          ls ./out/keensnap_*.ipk >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "Version: ${{ steps.validate.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          ls ./out/keensnap_*.ipk >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-  publish-latest-release:
+  publish-release:
     runs-on: ubuntu-22.04
     needs: [ build-package ]
+    permissions:
+      contents: write
     env:
       GH_REPO: ${{ github.repository }}
 
@@ -45,64 +97,95 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
+          name: keensnap-${{ needs.build-package.outputs.tag }}
           path: out
-          merge-multiple: true
 
-      - name: Resolve latest target release
-        id: target-release
+      - name: Ensure release matches the build commit
+        id: release
         uses: actions/github-script@v9
+        env:
+          RELEASE_TAG: ${{ needs.build-package.outputs.tag }}
         with:
           script: |
-            const { owner, repo } = context.repo;
-            const releases = await github.paginate(github.rest.repos.listReleases, {
-              owner,
-              repo,
-              per_page: 100,
-            });
-
-            const picked = releases.find((rel) => !rel.draft && !rel.prerelease);
-            if (!picked) {
-              core.setFailed('No release found to update');
-              return;
+            const tag = process.env.RELEASE_TAG;
+            const name = `Release ${tag}`;
+            const tagCommit = async (tag) => {
+              const { data: ref } = await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
+              let object = ref.object;
+              for (let depth = 0; object.type === 'tag' && depth < 5; depth++) {
+                ({ data: { object } } = await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha }));
+              }
+              if (object.type !== 'commit') throw new Error(`Tag ${tag} does not resolve to a commit`);
+              return object.sha;
+            };
+            try {
+              if (await tagCommit(tag) !== context.sha) throw new Error(`Tag ${tag} moved to another commit`);
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              await github.rest.git.createRef({ ...context.repo, ref: `refs/tags/${tag}`, sha: context.sha });
             }
+            let release;
+            try {
+              ({ data: release } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag }));
+              await github.rest.repos.updateRelease({ ...context.repo, release_id: release.id, name });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              const releases = await github.paginate(github.rest.repos.listReleases, { ...context.repo, per_page: 100 });
+              const existingDraft = releases.find((rel) => rel.draft && rel.tag_name === tag);
+              if (existingDraft) {
+                ({ data: release } = await github.rest.repos.updateRelease({
+                  ...context.repo,
+                  release_id: existingDraft.id,
+                  name,
+                }));
+              } else {
+                ({ data: release } = await github.rest.repos.createRelease({
+                  ...context.repo,
+                  tag_name: tag,
+                  name,
+                  draft: true,
+                }));
+              }
+            }
+            core.setOutput('id', String(release.id));
+            core.setOutput('draft', String(release.draft));
 
-            core.setOutput('id', String(picked.id));
-            core.setOutput('tag', picked.tag_name);
-
-      - name: Remove previous ipk assets
+      - name: Upload new ipk assets to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ steps.target-release.outputs.id }}
-        run: |
-          gh api "repos/${{ github.repository }}/releases/${RELEASE_ID}/assets" \
-            --jq '.[] | select(.name | test("^keensnap_.*\\.ipk$")) | .id' \
-            | while read -r asset_id; do
-                [ -n "$asset_id" ] || continue
-                gh api -X DELETE "repos/${{ github.repository }}/releases/assets/${asset_id}"
-              done
-
-      - name: Upload new ipk assets to latest release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.target-release.outputs.tag }}
+          TAG: ${{ needs.build-package.outputs.tag }}
         run: |
           ls -la ./out/keensnap_*.ipk
-          gh release upload "$TAG" ./out/keensnap_*.ipk --clobber
+          gh release upload "$TAG" ./out/keensnap_*.ipk --clobber --repo "${{ github.repository }}"
+
+      - name: Publish the completed release
+        if: ${{ !inputs.skip_publish && steps.release.outputs.draft == 'true' }}
+        uses: actions/github-script@v9
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        with:
+          script: |
+            await github.rest.repos.updateRelease({
+              ...context.repo,
+              release_id: Number(process.env.RELEASE_ID),
+              draft: false,
+            });
 
       - name: Summary
         run: |
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "Updated channel: release" >> $GITHUB_STEP_SUMMARY
-          echo "Release tag: ${{ steps.target-release.outputs.tag }}" >> $GITHUB_STEP_SUMMARY
-          ls ./out/keensnap_*.ipk >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "Updated channel: release" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release tag: ${{ needs.build-package.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published: ${{ !inputs.skip_publish }}" >> "$GITHUB_STEP_SUMMARY"
+          ls ./out/keensnap_*.ipk >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dispatch
-        if: success()
+        if: ${{ success() && !inputs.skip_publish }}
         run: |
           curl -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: token ${{ secrets.AGGREGATOR_PAT }}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/spatiumstas/feedly/dispatches \
-            -d '{"event_type":"package-built","client_payload":{"package":"${{ github.repository }}","channel":"release","tag":"${{ steps.target-release.outputs.tag }}"}}'
+            -d '{"event_type":"package-built","client_payload":{"package":"'"${{ github.repository }}"'","channel":"release","tag":"'"${{ needs.build-package.outputs.tag }}"'"}}'

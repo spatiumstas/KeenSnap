@@ -2,12 +2,13 @@
 
 CONFIG_FILE="/opt/root/KeenSnap/config.conf"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+LOG_FILE="${LOG_FILE:-/opt/var/log/keensnap.log}"
+KEENSNAP_SCRIPT="/opt/root/KeenSnap/keensnap.sh"
 SCRIPT_VERSION=""
 USERAGENT="KeenSnap/$SCRIPT_VERSION"
 RCI_URL="http://127.0.0.1:79/rci"
-PATH_SNAPD="/opt/etc/ndm/schedule.d/99-keensnap.sh"
 PROJECT_URL="https://github.com/spatiumstas/keensnap"
-REMOTE_VERSION=$(curl -s "https://api.github.com/repos/spatiumstas/keensnap/releases/latest" | grep -Po '"tag_name": "\K.*?(?=")')
+REMOTE_VERSION=$(curl -s "https://api.github.com/repos/spatiumstas/keensnap/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null)
 RELEASE_NOTES="$PROJECT_URL/releases/tag"
 datetime=$(date +%Y-%m-%d_%H-%M)
 date="backup$datetime"
@@ -20,762 +21,853 @@ EMOJI_FAIL="<tg-emoji emoji-id='5240241223632954241'>❌</tg-emoji>"
 EMOJI_UPDATE="<tg-emoji emoji-id='5386367538735104399'>⌛</tg-emoji>"
 EMOJI_NEW="<tg-emoji emoji-id='5375338737028841420'>🔄</tg-emoji>"
 EMOJI_PART="<tg-emoji emoji-id='5359741159566484212'>🗳</tg-emoji>"
-items=""
-statuses=""
-(
-  case "$1" in
+
+case "$1" in
   start)
-    if [ -n "$2" ]; then
-      SCHEDULE="$2"
+    [ -n "$2" ] || exit 1
+    SCHEDULE="$2"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
 
-      log() {
-        local message="$(date '+%Y-%m-%d %H:%M:%S') [INFO] $*"
-        echo "$message"
-        logger -p notice -t KeenSnap "$*"
-      }
+LOG_TRIMMED=0
+clean_log() {
+  local log_file="$1"
+  local max_size=524288
+  local current_size
 
-      error() {
-        local message="$(date '+%Y-%m-%d %H:%M:%S') [ERROR] $*"
-        echo "$message"
-        logger -p err -t KeenSnap "$*"
-      }
+  mkdir -p "$(dirname "$log_file")"
+  if [ ! -f "$log_file" ]; then
+    touch "$log_file"
+  fi
 
-      success() {
-        local message="$(date '+%Y-%m-%d %H:%M:%S') [SUCCESS] $*"
-        echo "$message"
-        logger -p notice -t KeenSnap "$*"
-      }
+  current_size=$(wc -c <"$log_file")
+  if [ "$current_size" -gt "$max_size" ]; then
+    sed -i '1,100d' "$log_file"
+    LOG_TRIMMED=1
+  fi
+}
 
-      rci_curl() {
-        if [ -n "${RCI_TOKEN:-}" ]; then
-          curl -A "$USERAGENT" -H "X-Ndma-Tkn: $RCI_TOKEN" "$@"
-        else
-          curl -A "$USERAGENT" "$@"
-        fi
-      }
+clean_log "$LOG_FILE"
+EXIT_CODE_FILE=$(mktemp 2>/dev/null) || EXIT_CODE_FILE="/tmp/keensnap_rc.$$"
 
-      rci_request() {
-        local endpoint="$1"
-        rci_curl -s "$RCI_URL/$endpoint"
-      }
+(
+  log() {
+    local message="$(date '+%Y-%m-%d %H:%M:%S') [INFO] $*"
+    echo "$message"
+    logger -p notice -t KeenSnap "$*"
+  }
 
-      rci_parse() {
-        local command="$1"
-        local error_message="${2:-Ошибка RCI}"
-        local response
+  error() {
+    local message="$(date '+%Y-%m-%d %H:%M:%S') [ERROR] $*"
+    echo "$message"
+    logger -p err -t KeenSnap "$*"
+  }
 
-        if ! response=$(rci_curl -fsS -H "Content-Type: application/json" \
-          -d "[{\"parse\":\"$command\"}]" \
-          "$RCI_URL/" 2>&1); then
-          rci_handle_error "$error_message" "$response"
-          return 1
-        fi
+  success() {
+    local message="$(date '+%Y-%m-%d %H:%M:%S') [SUCCESS] $*"
+    echo "$message"
+    logger -p notice -t KeenSnap "$*"
+  }
 
-        if ! rci_response_ok "$response"; then
-          rci_handle_error "$error_message" "$response"
-          return 1
-        fi
-      }
+  rci_curl() {
+    if [ -n "${RCI_TOKEN:-}" ]; then
+      curl -A "$USERAGENT" -H "X-Ndma-Tkn: $RCI_TOKEN" "$@"
+    else
+      curl -A "$USERAGENT" "$@"
+    fi
+  }
 
-      rci_response_ok() {
-        printf '%s' "$1" | jq -e '[.. | objects | select(.status? == "error")] | length == 0' >/dev/null 2>&1
-      }
+  rci_request() {
+    local endpoint="$1"
+    rci_curl -s "$RCI_URL/$endpoint"
+  }
 
-      rci_handle_error() {
-        error "$1"
-        printf '%s\n' "$2"
-      }
+  rci_parse() {
+    local command="$1"
+    local error_message="${2:-Ошибка RCI}"
+    local payload response
 
-      check_rci_token() {
-        [ -z "${RCI_TOKEN:-}" ] && return 0
+    if ! payload=$(jq -nc --arg cmd "$command" '[{parse: $cmd}]'); then
+      error "$error_message"
+      return 1
+    fi
 
-        if rci_curl -fsS -o /dev/null \
-          -H "Accept: application/json" \
-          "$RCI_URL/whoami"; then
-          return 0
-        fi
+    if ! response=$(rci_curl -fsS -H "Content-Type: application/json" \
+      -d "$payload" \
+      "$RCI_URL/" 2>&1); then
+      rci_handle_error "$error_message" "$response"
+      return 1
+    fi
 
-        error "Токен RCI недействителен или отозван. Бэкап остановлен."
-        if has_upload_method "Telegram"; then
-          send_to_telegram "$EMOJI_FAIL Токен RCI недействителен или отозван. Бэкап остановлен." ""
-        fi
-        return 1
-      }
+    if ! rci_response_ok "$response"; then
+      rci_handle_error "$error_message" "$response"
+      return 1
+    fi
+  }
 
-      ndmc_cli() {
-        unset LD_LIBRARY_PATH
-        ndmc -c "$@"
-      }
-      
-      get_device_info() {
-        version_output=$(rci_request "show/version" 2>/dev/null)
-        DEVICE=$(echo "$version_output" | grep -o '"device": "[^"]*"' | cut -d'"' -f4 2>/dev/null)
-        FW_VERSION=$(echo "$version_output" | grep -o '"release": "[^"]*"' | cut -d'"' -f4 2>/dev/null)
-        FW_VERSION_TITLE=$(echo "$version_output" | grep -o '"title": "[^"]*"' | cut -d'"' -f4 2>/dev/null)
-        DEVICE_ID=$(echo "$version_output" | grep -o '"hw_id": "[^"]*"' | cut -d'"' -f4 2>/dev/null)
+  rci_response_ok() {
+    printf '%s' "$1" | jq -e '[.. | objects | select(.status? == "error")] | length == 0' >/dev/null 2>&1
+  }
 
-        [ -z "$DEVICE" ] && DEVICE="unknown"
-        [ -z "$FW_VERSION" ] && FW_VERSION="unknown"
-        [ -z "$FW_VERSION_TITLE" ] && FW_VERSION_TITLE="$FW_VERSION"
-        [ -z "$DEVICE_ID" ] && DEVICE_ID="unknown"
-      }
+  rci_handle_error() {
+    error "$1"
+    printf '%s\n' "$2"
+  }
 
-      get_architecture() {
-        arch=$(opkg print-architecture | grep -oE 'mips-3|mipsel-3|aarch64-3' | head -n 1)
+  normalize_upload_methods() {
+    printf '%s\n' "$1" | tr ',' ' ' | tr ' ' '\n' | sed '/^$/d' | awk '!seen[$0]++'
+  }
 
-        case "$arch" in
-        "mips-3") echo "mips" ;;
-        "mipsel-3") echo "mipsel" ;;
-        "aarch64-3") echo "aarch64" ;;
-        *) echo "unknown_arch" ;;
-        esac
-      }
+  has_upload_method() {
+    local target="$1"
+    local methods
 
-      package_check() {
-        package="$1"
-        if ! opkg list-installed | grep -q "^$package"; then
-          opkg update && opkg install "$package"
-        fi
-      }
+    [ -z "$UPLOAD_METHOD" ] && return 1
+    methods=$(normalize_upload_methods "$UPLOAD_METHOD")
+    printf '%s\n' "$methods" | grep -qx "$target"
+  }
 
-      clean_log() {
-        local log_file="$1"
-        local max_size=524288
+  notify_telegram_error() {
+    local message="$1"
+    local file_path="${2:-}"
+    if has_upload_method "Telegram"; then
+      send_to_telegram "$message" "$file_path"
+    fi
+  }
 
-        if [ ! -f $log_file ]; then
-          touch $log_file
-        fi
+  check_rci_token() {
+    [ -z "${RCI_TOKEN:-}" ] && return 0
 
-        local current_size=$(wc -c <"$log_file")
-        if [ $current_size -gt $max_size ]; then
-          sed -i '1,100d' "$log_file"
-          log "Лог-файл был обрезан на первые 100 строк."
-        fi
-      }
+    if rci_curl -fsS -o /dev/null \
+      -H "Accept: application/json" \
+      "$RCI_URL/whoami"; then
+      return 0
+    fi
 
-      curl_with_network() {
-        if [ -n "${PROXY_INTERFACE:-}" ] && [ -n "${TG_PROXY:-}" ]; then
-          curl --interface "$PROXY_INTERFACE" --proxy "$TG_PROXY" "$@"
-        elif [ -n "${PROXY_INTERFACE:-}" ]; then
-          curl --interface "$PROXY_INTERFACE" "$@"
-        elif [ -n "${TG_PROXY:-}" ]; then
-          curl --proxy "$TG_PROXY" "$@"
-        else
-          curl "$@"
-        fi
-      }
+    error "Токен RCI недействителен или отозван. Бэкап остановлен."
+    notify_telegram_error "$EMOJI_FAIL Токен RCI недействителен или отозван. Бэкап остановлен."
+    return 1
+  }
 
-      json_extract_value() {
-        local payload="$1"
-        local key="$2"
-        echo "$payload" | sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
-      }
+  get_device_info() {
+    local version_output parsed
+    DEVICE="unknown"
+    FW_VERSION="unknown"
+    FW_VERSION_TITLE="unknown"
+    DEVICE_ID="unknown"
 
-      escape_html() {
-        printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
-      }
+    version_output=$(rci_request "show/version" 2>/dev/null)
+    [ -n "$version_output" ] || return 0
 
-      execute_telegram_request() {
-        local request_type="$1"
-        shift
-        local response
-        local response_body
+    parsed=$(printf '%s\n' "$version_output" | jq -r '
+      [
+        (.device // "unknown"),
+        (.release // "unknown"),
+        (.title // ""),
+        (.hw_id // "unknown")
+      ] | @tsv
+    ' 2>/dev/null) || return 0
 
-        case "$request_type" in
-          "message")
-            local payload="$1"
-            local curl_output=$(curl_with_network -s -w "\n%{http_code}" -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" -H "Content-Type: application/json" -d "$payload")
-            response=$(echo "$curl_output" | tail -n 1)
-            response_body=$(echo "$curl_output" | sed '$d')
-            ;;
-          "document")
-            local chat_id="$1"
-            local file_path="$2"
-            local caption="$3"
-            local topic_id="$4"
-            local reply_markup="${5:-}"
-            local curl_output=$(curl_with_network -s -w "\n%{http_code}" \
-              -F "chat_id=$chat_id" \
-              -F "document=@$file_path" \
-              --form-string "caption=$caption" \
-              -F "parse_mode=HTML" \
-              ${topic_id:+-F "message_thread_id=$topic_id"} \
-              ${reply_markup:+-F "reply_markup=$reply_markup"} \
-              "https://api.telegram.org/bot$BOT_TOKEN/sendDocument")
-            response=$(echo "$curl_output" | tail -n 1)
-            response_body=$(echo "$curl_output" | sed '$d')
-            ;;
-        esac
+    IFS=$(printf '\t') read -r DEVICE FW_VERSION FW_VERSION_TITLE DEVICE_ID <<EOF
+$parsed
+EOF
+    [ -z "$DEVICE" ] && DEVICE="unknown"
+    [ -z "$FW_VERSION" ] && FW_VERSION="unknown"
+    [ -z "$FW_VERSION_TITLE" ] && FW_VERSION_TITLE="$FW_VERSION"
+    [ -z "$DEVICE_ID" ] && DEVICE_ID="unknown"
+  }
 
-        echo "$response|$response_body"
-      }
+  get_architecture() {
+    local arch
+    arch=$(opkg print-architecture | grep -oE 'mips-3|mipsel-3|aarch64-3' | head -n 1)
 
-      send_to_gdrive() {
-        local file_path="$1"
-        local file_name
-        local token_response
-        local access_token
-        local metadata
-        local response
-        local file_id
-        local retry_count=0
-        local max_retries=3
-        local retry_delay=5
+    case "$arch" in
+    "mips-3") echo "mips" ;;
+    "mipsel-3") echo "mipsel" ;;
+    "aarch64-3") echo "aarch64" ;;
+    *) echo "unknown_arch" ;;
+    esac
+  }
 
-        if [ -z "$GD_CLIENT_ID" ] || [ -z "$GD_CLIENT_SECRET" ] || [ -z "$GD_REFRESH_TOKEN" ]; then
-          log "CLIENT_ID/CLIENT_SECRET/REFRESH_TOKEN не заданы. Отправка в Google Drive пропущена."
-          return 0
-        fi
+  package_check() {
+    local package="$1"
+    if ! opkg list-installed 2>/dev/null | grep -q "^${package} - "; then
+      opkg update && opkg install "$package"
+    fi
+  }
 
-        file_name=$(basename "$file_path")
-        metadata="{\"name\":\"$file_name\",\"mimeType\":\"application/gzip\""
-        if [ -n "$GD_FOLDER_ID" ]; then
-          metadata="$metadata,\"parents\":[\"$GD_FOLDER_ID\"]"
-        fi
-        metadata="$metadata}"
+  curl_with_network() {
+    if [ -n "${PROXY_INTERFACE:-}" ] && [ -n "${TG_PROXY:-}" ]; then
+      curl --interface "$PROXY_INTERFACE" --proxy "$TG_PROXY" "$@"
+    elif [ -n "${PROXY_INTERFACE:-}" ]; then
+      curl --interface "$PROXY_INTERFACE" "$@"
+    elif [ -n "${TG_PROXY:-}" ]; then
+      curl --proxy "$TG_PROXY" "$@"
+    else
+      curl "$@"
+    fi
+  }
 
-        while [ $retry_count -lt $max_retries ]; do
-          token_response=$(curl -s -X POST "https://oauth2.googleapis.com/token" \
-            -d "client_id=$GD_CLIENT_ID" \
-            -d "client_secret=$GD_CLIENT_SECRET" \
-            -d "refresh_token=$GD_REFRESH_TOKEN" \
-            -d "grant_type=refresh_token")
-          access_token=$(json_extract_value "$token_response" "access_token")
+  escape_html() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
+  }
 
-          if [ -z "$access_token" ]; then
-            error "Не удалось получить Google Drive access_token"
-          else
-            response=$(curl -s -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
-              -H "Authorization: Bearer $access_token" \
-              -F "metadata=$metadata;type=application/json" \
-              -F "file=@$file_path;type=application/gzip")
+  run_with_retry() {
+    local retry_label="$1"
+    local exhaust_message="$2"
+    shift 2
+    local retry_count=0
+    local max_retries=3
+    local retry_delay=5
 
-            file_id=$(json_extract_value "$response" "id")
-            if [ -n "$file_id" ]; then
-              success "Архив загружен в Google Drive"
-              cleanup_gdrive_archives "$access_token" "$file_id"
-              return 0
-            fi
-
-            error "Ошибка загрузки в Google Drive. Ответ: $response"
-          fi
-
-          retry_count=$((retry_count + 1))
-          if [ $retry_count -lt $max_retries ]; then
-            log "Повторная попытка загрузки в Google Drive... (попытка $retry_count из $max_retries)"
-            sleep $retry_delay
-          fi
-        done
-
-        return 1
-      }
-
-      send_to_webdav() {
-        local file_path="$1"
-        local file_name
-        local target_url
-        local curl_output
-        local curl_rc
-        local response_code
-        local response_body
-        local retry_count=0
-        local max_retries=3
-        local retry_delay=5
-        local insecure_arg=""
-
-        if [ -z "$WD_URL" ]; then
-          log "WD_URL не задан. Отправка в WebDAV пропущена."
-          return 0
-        fi
-
-        [ "$WD_INSECURE" = "true" ] && insecure_arg="-k"
-
-        file_name=$(basename "$file_path")
-        case "$WD_URL" in
-          */) target_url="${WD_URL}${file_name}" ;;
-          *) target_url="$WD_URL" ;;
-        esac
-
-        log "Отправка архива в WebDAV: $target_url"
-
-        while [ $retry_count -lt $max_retries ]; do
-          if [ -n "$WD_USERNAME" ] || [ -n "$WD_PASSWORD" ]; then
-            curl_output=$(curl -sS -L --anyauth $insecure_arg -w "\n%{http_code}" -u "$WD_USERNAME:$WD_PASSWORD" -T "$file_path" "$target_url" 2>&1)
-          else
-            curl_output=$(curl -sS -L $insecure_arg -w "\n%{http_code}" -T "$file_path" "$target_url" 2>&1)
-          fi
-          curl_rc=$?
-
-          response_code=$(echo "$curl_output" | tail -n 1)
-          response_body=$(echo "$curl_output" | sed '$d')
-
-          if [ $curl_rc -eq 0 ]; then
-            case "$response_code" in
-              200|201|204)
-                success "Архив загружен в WebDAV"
-                cleanup_webdav_archives "$file_name"
-                return 0
-                ;;
-              *)
-                error "Ошибка загрузки в WebDAV (HTTP $response_code). Ответ: $response_body"
-                ;;
-            esac
-          else
-            error "Ошибка curl при загрузке в WebDAV (code $curl_rc). Ответ: $response_body"
-          fi
-
-          retry_count=$((retry_count + 1))
-          if [ $retry_count -lt $max_retries ]; then
-            log "Повторная попытка загрузки в WebDAV... (попытка $retry_count из $max_retries)"
-            sleep $retry_delay
-          fi
-        done
-
-        return 1
-      }
-
-      send_archive_by_method() {
-        local report="$1"
-        local archive_path="$2"
-        local keyboard="${3:-}"
-        local methods="$UPLOAD_METHOD"
-        local sent_count=0
-
-        if [ -z "$methods" ]; then
-          log "UPLOAD_METHOD не задан, отправка пропущена"
-          return 0
-        fi
-
-        methods=$(echo "$methods" | tr ',' ' ' | tr ' ' '\n' | sed '/^$/d' | awk '!seen[$0]++')
-
-        for method in $methods; do
-          case "$method" in
-            Telegram)
-              if send_to_telegram "$report" "$archive_path" "$keyboard"; then
-                sent_count=$((sent_count + 1))
-              else
-                error "Ошибка отправки в Telegram"
-              fi
-              ;;
-            GDrive)
-              if send_to_gdrive "$archive_path"; then
-                sent_count=$((sent_count + 1))
-              else
-                error "Ошибка отправки в Google Drive"
-              fi
-              ;;
-            WebDAV)
-              if send_to_webdav "$archive_path"; then
-                sent_count=$((sent_count + 1))
-              else
-                error "Ошибка отправки в WebDAV"
-              fi
-              ;;
-            *)
-              error "Неизвестный метод отправки: $method"
-              ;;
-          esac
-        done
-
-        if [ "$sent_count" -eq 0 ]; then
-          return 1
-        fi
+    while [ "$retry_count" -lt "$max_retries" ]; do
+      if "$@"; then
         return 0
-      }
+      fi
+      retry_count=$((retry_count + 1))
+      if [ "$retry_count" -lt "$max_retries" ]; then
+        log "${retry_label}... (попытка $retry_count из $max_retries)"
+        sleep "$retry_delay"
+      fi
+    done
 
-      has_upload_method() {
-        local target="$1"
-        local methods="$UPLOAD_METHOD"
+    [ -n "$exhaust_message" ] && error "$exhaust_message ($max_retries из $max_retries)"
+    return 1
+  }
 
-        [ -z "$methods" ] && return 1
+  get_retain_days() {
+    local verbose="${1:-0}"
+    local days
 
-        methods=$(echo "$methods" | tr ',' ' ' | tr ' ' '\n' | sed '/^$/d' | awk '!seen[$0]++')
-        echo "$methods" | grep -qx "$target"
-      }
+    [ -n "${RETAIN_ARCHIVES_DAYS:-}" ] || return 1
+    case "$RETAIN_ARCHIVES_DAYS" in
+      *[!0-9]*)
+        [ "$verbose" = "1" ] && log "RETAIN_ARCHIVES_DAYS задан некорректно: $RETAIN_ARCHIVES_DAYS. Очистка пропущена"
+        return 1
+        ;;
+    esac
+    days=$(expr "$RETAIN_ARCHIVES_DAYS" + 0 2>/dev/null) || return 1
+    if [ "$days" -eq 0 ]; then
+      [ "$verbose" = "1" ] && log "Очистка старых архивов отключена"
+      return 1
+    fi
+    if [ "$days" -gt 20000 ]; then
+      [ "$verbose" = "1" ] && error "Некорректный срок хранения архивов: $days"
+      return 1
+    fi
+    printf '%s' "$days"
+  }
 
-      cleanup_old_archives() {
-        local old_count=0
-        local old_list
+  execute_telegram_request() {
+    local request_type="$1"
+    shift
+    local curl_output response response_body
 
-        if [ -z "$RETAIN_ARCHIVES_DAYS" ]; then
+    case "$request_type" in
+      "message")
+        local payload="$1"
+        curl_output=$(curl_with_network -s -w "\n%{http_code}" -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" -H "Content-Type: application/json" -d "$payload")
+        response=$(printf '%s\n' "$curl_output" | tail -n 1)
+        response_body=$(printf '%s\n' "$curl_output" | sed '$d')
+        ;;
+      "document")
+        local chat_id="$1"
+        local file_path="$2"
+        local caption="$3"
+        local topic_id="$4"
+        local reply_markup="${5:-}"
+        set -- -s -w "\n%{http_code}" \
+          -F "chat_id=$chat_id" \
+          -F "document=@$file_path" \
+          --form-string "caption=$caption" \
+          -F "parse_mode=HTML"
+        [ -n "$topic_id" ] && set -- "$@" -F "message_thread_id=$topic_id"
+        [ -n "$reply_markup" ] && set -- "$@" --form-string "reply_markup=$reply_markup"
+        curl_output=$(curl_with_network "$@" "https://api.telegram.org/bot$BOT_TOKEN/sendDocument")
+        response=$(printf '%s\n' "$curl_output" | tail -n 1)
+        response_body=$(printf '%s\n' "$curl_output" | sed '$d')
+        ;;
+    esac
+
+    printf '%s|%s\n' "$response" "$response_body"
+  }
+
+  gdrive_upload_attempt() {
+    local file_path="$1"
+    local metadata="$2"
+    local mime_type="$3"
+    local token_response curl_output response_code response_body file_id
+
+    if [ -z "$GDRIVE_ACCESS_TOKEN" ]; then
+      token_response=$(curl -s -X POST "https://oauth2.googleapis.com/token" \
+        --data-urlencode "client_id=$GD_CLIENT_ID" \
+        --data-urlencode "client_secret=$GD_CLIENT_SECRET" \
+        --data-urlencode "refresh_token=$GD_REFRESH_TOKEN" \
+        --data-urlencode "grant_type=refresh_token")
+      GDRIVE_ACCESS_TOKEN=$(printf '%s' "$token_response" | jq -r '.access_token // empty' 2>/dev/null)
+      if [ -z "$GDRIVE_ACCESS_TOKEN" ]; then
+        error "Не удалось получить Google Drive access_token"
+        return 1
+      fi
+    fi
+
+    curl_output=$(curl -s -w "\n%{http_code}" -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
+      -H "Authorization: Bearer $GDRIVE_ACCESS_TOKEN" \
+      -F "metadata=$metadata;type=application/json" \
+      -F "file=@$file_path;type=$mime_type")
+    response_code=$(printf '%s\n' "$curl_output" | tail -n 1)
+    response_body=$(printf '%s\n' "$curl_output" | sed '$d')
+
+    if [ "$response_code" = "401" ]; then
+      GDRIVE_ACCESS_TOKEN=""
+      error "Google Drive вернул HTTP 401, обновляем access_token"
+      return 1
+    fi
+
+    file_id=$(printf '%s' "$response_body" | jq -r '.id // empty' 2>/dev/null)
+    if [ -n "$file_id" ]; then
+      success "Архив загружен в Google Drive"
+      cleanup_gdrive_archives "$GDRIVE_ACCESS_TOKEN" "$file_id"
+      return 0
+    fi
+
+    error "Ошибка загрузки в Google Drive (HTTP $response_code). Ответ: $response_body"
+    return 1
+  }
+
+  send_to_gdrive() {
+    local file_path="$1"
+    local file_name mime_type metadata
+
+    if [ -z "$GD_CLIENT_ID" ] || [ -z "$GD_CLIENT_SECRET" ] || [ -z "$GD_REFRESH_TOKEN" ]; then
+      error "CLIENT_ID/CLIENT_SECRET/REFRESH_TOKEN не заданы. Отправка в Google Drive пропущена."
+      return 1
+    fi
+
+    file_name=$(basename "$file_path")
+    case "$file_name" in
+      *.7z) mime_type="application/x-7z-compressed" ;;
+      *) mime_type="application/gzip" ;;
+    esac
+
+    if [ -n "$GD_FOLDER_ID" ]; then
+      metadata=$(jq -nc --arg name "$file_name" --arg mime "$mime_type" --arg parent "$GD_FOLDER_ID" \
+        '{name: $name, mimeType: $mime, parents: [$parent]}')
+    else
+      metadata=$(jq -nc --arg name "$file_name" --arg mime "$mime_type" \
+        '{name: $name, mimeType: $mime}')
+    fi
+
+    GDRIVE_ACCESS_TOKEN=""
+    run_with_retry "Повторная попытка загрузки в Google Drive" "" gdrive_upload_attempt "$file_path" "$metadata" "$mime_type"
+  }
+
+  webdav_upload_attempt() {
+    local file_path="$1"
+    local target_url="$2"
+    local file_name="$3"
+    local curl_output curl_rc response_code response_body
+
+    set -- -sS -L -w "\n%{http_code}"
+    [ "$WD_INSECURE" = "true" ] && set -- "$@" -k
+    if [ -n "$WD_USERNAME" ] || [ -n "$WD_PASSWORD" ]; then
+      set -- "$@" --anyauth -u "$WD_USERNAME:$WD_PASSWORD"
+    fi
+
+    curl_output=$(curl "$@" -T "$file_path" "$target_url" 2>&1)
+    curl_rc=$?
+    response_code=$(printf '%s\n' "$curl_output" | tail -n 1)
+    response_body=$(printf '%s\n' "$curl_output" | sed '$d')
+
+    if [ "$curl_rc" -eq 0 ]; then
+      case "$response_code" in
+        200|201|204)
+          success "Архив загружен в WebDAV"
+          cleanup_webdav_archives "$file_name"
           return 0
-        fi
+          ;;
+        *)
+          error "Ошибка загрузки в WebDAV (HTTP $response_code). Ответ: $response_body"
+          ;;
+      esac
+    else
+      error "Ошибка curl при загрузке в WebDAV (code $curl_rc). Ответ: $response_body"
+    fi
+    return 1
+  }
 
-        if ! echo "$RETAIN_ARCHIVES_DAYS" | grep -Eq '^[0-9]+$'; then
-          log "RETAIN_ARCHIVES_DAYS задан некорректно: $RETAIN_ARCHIVES_DAYS. Очистка пропущена"
-          return 0
-        fi
+  send_to_webdav() {
+    local file_path="$1"
+    local file_name wd_base_url target_url
 
-        if [ "$RETAIN_ARCHIVES_DAYS" -eq 0 ]; then
-          log "Очистка старых архивов отключена"
-          return 0
-        fi
+    if [ -z "$WD_URL" ]; then
+      error "WD_URL не задан. Отправка в WebDAV пропущена."
+      return 1
+    fi
 
-        old_list=$(find "$SELECTED_DRIVE" -maxdepth 1 -type f \( -name "${DEVICE_ID}_*backup*.tar.gz" -o -name "${DEVICE_ID}_*backup*.7z" \) -mtime +"$(expr "$RETAIN_ARCHIVES_DAYS" - 1)" 2>/dev/null)
-        if [ -z "$old_list" ]; then
-          return 0
-        fi
+    file_name=$(basename "$file_path")
+    wd_base_url="${WD_URL%/}/"
+    target_url="${wd_base_url}${file_name}"
 
-        log "Удаление старого архива:"
-        echo "$old_list"
+    log "Отправка архива в WebDAV: $target_url"
+    run_with_retry "Повторная попытка загрузки в WebDAV" "" webdav_upload_attempt "$file_path" "$target_url" "$file_name"
+  }
 
-        for old_file in $old_list; do
-          if rm -f "$old_file"; then
-            old_count=$((old_count + 1))
+  send_archive_by_method() {
+    local report="$1"
+    local archive_path="$2"
+    local keyboard="${3:-}"
+    local methods method
+    local sent_count=0
+
+    methods=$(normalize_upload_methods "$UPLOAD_METHOD")
+    if [ -z "$methods" ]; then
+      log "UPLOAD_METHOD не задан, отправка пропущена"
+      return 0
+    fi
+
+    for method in $methods; do
+      case "$method" in
+        Telegram)
+          if send_to_telegram "$report" "$archive_path" "$keyboard"; then
+            sent_count=$((sent_count + 1))
           else
-            error "Не удалось удалить архив: $old_file"
+            error "Ошибка отправки в Telegram"
+          fi
+          ;;
+        GDrive)
+          if send_to_gdrive "$archive_path"; then
+            sent_count=$((sent_count + 1))
+          else
+            error "Ошибка отправки в Google Drive"
+          fi
+          ;;
+        WebDAV)
+          if send_to_webdav "$archive_path"; then
+            sent_count=$((sent_count + 1))
+          else
+            error "Ошибка отправки в WebDAV"
+          fi
+          ;;
+        *)
+          error "Неизвестный метод отправки: $method"
+          ;;
+      esac
+    done
+
+    if [ "$sent_count" -eq 0 ]; then
+      return 1
+    fi
+    return 0
+  }
+
+  cleanup_old_archives() {
+    local retain_days old_list old_file
+    local old_count=0
+
+    retain_days=$(get_retain_days 1) || return 0
+
+    if ! old_list=$(find "$SELECTED_DRIVE" -maxdepth 1 -type f \( -name "${DEVICE_ID}_*backup*.tar.gz" -o -name "${DEVICE_ID}_*backup*.7z" \) -mmin "+$((retain_days * 1440))" 2>/dev/null); then
+      old_list=$(find "$SELECTED_DRIVE" -maxdepth 1 -type f \( -name "${DEVICE_ID}_*backup*.tar.gz" -o -name "${DEVICE_ID}_*backup*.7z" \) -mtime "+$((retain_days - 1))" 2>/dev/null)
+    fi
+    if [ -z "$old_list" ]; then
+      return 0
+    fi
+
+    log "Удаление старого архива:"
+    printf '%s\n' "$old_list"
+
+    while IFS= read -r old_file; do
+      [ -z "$old_file" ] && continue
+      if rm -f "$old_file"; then
+        old_count=$((old_count + 1))
+      else
+        error "Не удалось удалить архив: $old_file"
+      fi
+    done <<EOF
+$old_list
+EOF
+
+    if [ "$old_count" -gt 0 ]; then
+      log "Удалено старых архивов: $old_count (хранение: $retain_days дней)"
+    fi
+  }
+
+  cleanup_gdrive_archives() {
+    local access_token="$1" current_id="$2" folder="${GD_FOLDER_ID:-root}"
+    local retain_days cutoff query response entries page_token="" file_id file_name code
+    local tab=$(printf '\t')
+
+    retain_days=$(get_retain_days 0) || return 0
+    [ "$DEVICE_ID" != "unknown" ] || { error "Очистка Google Drive пропущена: неизвестен идентификатор устройства"; return 0; }
+    case "$folder" in *[!A-Za-z0-9_-]*|'') error "Некорректный идентификатор папки Google Drive"; return 0 ;; esac
+    cutoff=$(date -u -d "@$(($(date +%s) - retain_days * 86400))" '+%Y-%m-%dT%H:%M:%SZ') || { error "Не удалось определить срок хранения Google Drive"; return 0; }
+    query="trashed = false and '$folder' in parents and modifiedTime < '$cutoff'"
+
+    while :; do
+      set -- -fsS -G -H "Authorization: Bearer $access_token" --data-urlencode "q=$query" \
+        --data-urlencode 'fields=nextPageToken,incompleteSearch,files(id,name,mimeType)' --data-urlencode 'pageSize=1000'
+      [ -z "$page_token" ] || set -- "$@" --data-urlencode "pageToken=$page_token"
+      if ! response=$(curl "$@" 'https://www.googleapis.com/drive/v3/files') ||
+        ! entries=$(printf '%s' "$response" | jq -r --arg prefix "${DEVICE_ID}_" --arg current "$current_id" '
+          if (.files | type) != "array" or .incompleteSearch == true then error("Invalid file list") else
+            (.nextPageToken // ""),
+            (.files[] | select(.id != $current and (.name | startswith($prefix)) and
+              (.name | contains("backup")) and ((.name | endswith(".tar.gz")) or (.name | endswith(".7z"))) and
+              .mimeType != "application/vnd.google-apps.folder") | [.id, .name] | @tsv)
+          end'); then
+        error "Не удалось получить список архивов Google Drive"
+        return 0
+      fi
+      {
+        IFS= read -r page_token
+        while IFS="$tab" read -r file_id file_name; do
+          case "$file_id" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+          if code=$(curl -fsS -X DELETE -H "Authorization: Bearer $access_token" -o /dev/null -w '%{http_code}' "https://www.googleapis.com/drive/v3/files/$file_id") && [ "$code" = 204 ]; then
+            log "Удалён старый архив Google Drive: $file_name"
+          else
+            error "Не удалось удалить архив Google Drive: $file_name"
           fi
         done
-
-        if [ "$old_count" -gt 0 ]; then
-          log "Удалено старых архивов: $old_count (хранение: $RETAIN_ARCHIVES_DAYS дней)"
-        fi
-      }
-
-      cleanup_gdrive_archives() {
-        local access_token="$1" current_id="$2" folder="${GD_FOLDER_ID:-root}"
-        local retain_days cutoff query response entries page_token="" file_id file_name code
-        local tab=$(printf '\t')
-
-        case "$RETAIN_ARCHIVES_DAYS" in ''|*[!0-9]*) return 0 ;; esac
-        [ "$RETAIN_ARCHIVES_DAYS" -gt 0 ] 2>/dev/null && [ "$RETAIN_ARCHIVES_DAYS" -le 20000 ] 2>/dev/null || return 0
-        [ "$DEVICE_ID" != "unknown" ] || { error "Очистка Google Drive пропущена: неизвестен идентификатор устройства"; return 0; }
-        case "$folder" in *[!A-Za-z0-9_-]*|'') error "Некорректный идентификатор папки Google Drive"; return 0 ;; esac
-        retain_days=$(expr "$RETAIN_ARCHIVES_DAYS" + 0)
-        cutoff=$(date -u -d "@$(($(date +%s) - retain_days * 86400))" '+%Y-%m-%dT%H:%M:%SZ') || { error "Не удалось определить срок хранения Google Drive"; return 0; }
-        query="trashed = false and '$folder' in parents and modifiedTime < '$cutoff'"
-
-        while :; do
-          set -- -fsS -G -H "Authorization: Bearer $access_token" --data-urlencode "q=$query" \
-            --data-urlencode 'fields=nextPageToken,incompleteSearch,files(id,name,mimeType)' --data-urlencode 'pageSize=1000'
-          [ -z "$page_token" ] || set -- "$@" --data-urlencode "pageToken=$page_token"
-          if ! response=$(curl "$@" 'https://www.googleapis.com/drive/v3/files') ||
-            ! entries=$(printf '%s' "$response" | jq -r --arg prefix "${DEVICE_ID}_" --arg current "$current_id" '
-              if (.files | type) != "array" or .incompleteSearch == true then error("Invalid file list") else
-                (.nextPageToken // ""),
-                (.files[] | select(.id != $current and (.name | startswith($prefix)) and
-                  (.name | contains("backup")) and ((.name | endswith(".tar.gz")) or (.name | endswith(".7z"))) and
-                  .mimeType != "application/vnd.google-apps.folder") | [.id, .name] | @tsv)
-              end'); then
-            error "Не удалось получить список архивов Google Drive"
-            return 0
-          fi
-          {
-            IFS= read -r page_token
-            while IFS="$tab" read -r file_id file_name; do
-              case "$file_id" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
-              if code=$(curl -fsS -X DELETE -H "Authorization: Bearer $access_token" -o /dev/null -w '%{http_code}' "https://www.googleapis.com/drive/v3/files/$file_id") && [ "$code" = 204 ]; then
-                log "Удалён старый архив Google Drive: $file_name"
-              else
-                error "Не удалось удалить архив Google Drive: $file_name"
-              fi
-            done
-          } <<EOF
+      } <<EOF
 $entries
 EOF
-          [ -n "$page_token" ] || break
-        done
+      [ -n "$page_token" ] || break
+    done
+  }
+
+  cleanup_webdav_archives() {
+    local listing formatted code entry href name modified modified_epoch cutoff base no_scheme wd_base_url retain_days entries
+    local current_file="$1"
+
+    retain_days=$(get_retain_days 0) || return 0
+    [ "$DEVICE_ID" != "unknown" ] || { error "Очистка WebDAV пропущена: неизвестен идентификатор устройства"; return 0; }
+    if ! command -v xmllint >/dev/null 2>&1; then
+      package_check "libxml2-utils" || { error "Не удалось установить libxml2-utils для очистки WebDAV"; return 0; }
+    fi
+
+    wd_base_url="${WD_URL%/}/"
+    no_scheme="${wd_base_url#*://}"
+    case "$no_scheme" in
+      */*) base="/${no_scheme#*/}" ;;
+      *) base="/" ;;
+    esac
+
+    set -- -sS -L
+    [ "$WD_INSECURE" = "true" ] && set -- "$@" -k
+    if [ -n "$WD_USERNAME" ] || [ -n "$WD_PASSWORD" ]; then
+      set -- "$@" --anyauth -u "$WD_USERNAME:$WD_PASSWORD"
+    fi
+
+    listing=$(mktemp) || return 0
+    formatted=$(mktemp) || { rm -f "$listing"; return 0; }
+
+    if ! code=$(curl "$@" -X PROPFIND -H 'Depth: 1' -H 'Content-Type: application/xml' --data '<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/></d:prop></d:propfind>' -o "$listing" -w '%{http_code}' "$wd_base_url") ||
+       [ "$code" != 207 ] || ! xmllint --nonet --format "$listing" >"$formatted" 2>/dev/null; then
+      error "Не удалось получить список WebDAV (HTTP ${code:-000})"
+      rm -f "$listing" "$formatted"
+      return 0
+    fi
+
+    entries=$(awk '
+      /<([A-Za-z0-9_.-]+:)?response([[:space:]>]|$)/ {
+        in_resp = 1; href = ""; mod = ""; in_ps = 0; p_mod = ""; p_ok = 0
       }
+      in_resp && /<([A-Za-z0-9_.-]+:)?href([[:space:]>]|$)/ {
+        v = $0
+        sub(/.*<([A-Za-z0-9_.-]+:)?href[^>]*>/, "", v)
+        sub(/<\/([A-Za-z0-9_.-]+:)?href>.*/, "", v)
+        href = v
+      }
+      in_resp && /<([A-Za-z0-9_.-]+:)?propstat([[:space:]>]|$)/ {
+        in_ps = 1; p_mod = ""; p_ok = 0
+      }
+      in_ps && /<([A-Za-z0-9_.-]+:)?getlastmodified([[:space:]>]|$)/ {
+        v = $0
+        sub(/.*<([A-Za-z0-9_.-]+:)?getlastmodified[^>]*>/, "", v)
+        sub(/<\/([A-Za-z0-9_.-]+:)?getlastmodified>.*/, "", v)
+        p_mod = v
+      }
+      in_ps && /<([A-Za-z0-9_.-]+:)?status([[:space:]>]|$)/ && index($0, " 200 ") > 0 {
+        p_ok = 1
+      }
+      in_ps && /<\/([A-Za-z0-9_.-]+:)?propstat>/ {
+        if (p_ok && p_mod != "") mod = p_mod
+        in_ps = 0
+      }
+      in_resp && /<\/([A-Za-z0-9_.-]+:)?response>/ {
+        if (href != "") print href "|" mod
+        in_resp = 0
+      }
+    ' "$formatted")
 
-      cleanup_webdav_archives() {
-        local listing code count i entry href name modified modified_epoch cutoff xpath node base retain_days
-        local current_file="$1"
+    cutoff=$(($(date +%s) - retain_days * 86400))
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      href=${entry%%|*}
+      modified=${entry#*|}
+      name=${href##*/}
+      case "$href" in "$base$name"|"$wd_base_url$name") ;; *) continue ;; esac
+      [ "$name" != "$current_file" ] || continue
+      case "$name" in "$DEVICE_ID"_*backup*.tar.gz|"$DEVICE_ID"_*backup*.7z) ;; *) continue ;; esac
+      case "$name" in *[!A-Za-z0-9._-]*) continue ;; esac
+      [ -n "$modified" ] || continue
+      modified_epoch=$(LC_ALL=C date -u -d "$modified" +%s 2>/dev/null) ||
+        modified_epoch=$(LC_ALL=C date -u -D '%a, %d %b %Y %H:%M:%S GMT' -d "$modified" +%s 2>/dev/null) ||
+        { error "Не удалось определить дату архива WebDAV: $name"; continue; }
+      if [ -n "$modified_epoch" ] && [ "$modified_epoch" -le "$cutoff" ]; then
+        code=$(curl "$@" -X DELETE -o /dev/null -w '%{http_code}' "$wd_base_url$name") || code=000
+        case "$code" in 200|202|204) log "Удалён старый архив WebDAV: $name" ;; *) error "Не удалось удалить архив WebDAV: $name (HTTP $code)" ;; esac
+      fi
+    done <<EOF
+$entries
+EOF
+    rm -f "$listing" "$formatted"
+  }
 
-        case "$RETAIN_ARCHIVES_DAYS" in ''|*[!0-9]*) return 0 ;; esac
-        [ "$RETAIN_ARCHIVES_DAYS" -gt 0 ] 2>/dev/null || return 0
-        [ "$DEVICE_ID" != "unknown" ] || { error "Очистка WebDAV пропущена: неизвестен идентификатор устройства"; return 0; }
-        [ "$RETAIN_ARCHIVES_DAYS" -le 20000 ] 2>/dev/null || { error "Некорректный срок хранения архивов"; return 0; }
-        if ! command -v xmllint >/dev/null 2>&1; then
-          package_check "libxml2-utils" || { error "Не удалось установить libxml2-utils для очистки WebDAV"; return 0; }
-        fi
-        retain_days=$(expr "$RETAIN_ARCHIVES_DAYS" + 0)
-        base=${WD_URL#*://}
-        base=/${base#*/}
-        set -- -sS
-        [ "$WD_INSECURE" = "true" ] && set -- "$@" -k
-        if [ -n "$WD_USERNAME" ] || [ -n "$WD_PASSWORD" ]; then
-          set -- "$@" --anyauth -u "$WD_USERNAME:$WD_PASSWORD"
-        fi
-        listing=$(mktemp) || return 0
-        xpath="/*[local-name()='multistatus' and namespace-uri()='DAV:']/*[local-name()='response' and namespace-uri()='DAV:']"
-        if ! code=$(curl "$@" -X PROPFIND -H 'Depth: 1' -H 'Content-Type: application/xml' --data '<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/></d:prop></d:propfind>' -o "$listing" -w '%{http_code}' "$WD_URL") ||
-           [ "$code" != 207 ] || ! count=$(xmllint --nonet --xpath "count($xpath)" "$listing" 2>/dev/null); then
-          error "Не удалось получить список WebDAV (HTTP $code)"
-          rm -f "$listing"
+  telegram_attempt() {
+    local request_type="$1"
+    local success_message="$2"
+    local error_prefix="$3"
+    shift 3
+    local result response response_body
+
+    result=$(execute_telegram_request "$request_type" "$@")
+    response="${result%%|*}"
+    response_body="${result#*|}"
+
+    if [ "$response" = "200" ] && printf '%s' "$response_body" | jq -e '.ok == true' >/dev/null 2>&1; then
+      if [ -n "$success_message" ]; then
+        success "$success_message"
+      fi
+      return 0
+    fi
+
+    if [ -z "$response_body" ]; then
+      error "${error_prefix}: пустой ответ сервера (HTTP ${response:-000})"
+    else
+      error "${error_prefix} (HTTP $response). Ответ сервера: $response_body"
+    fi
+    return 1
+  }
+
+  send_with_retry() {
+    run_with_retry "Повторная попытка отправки" "Все попытки отправки исчерпаны" telegram_attempt "$@"
+  }
+
+  send_to_telegram() {
+    if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+      error "Токен бота или ID чата не заданы. Отправка в Telegram пропущена."
+      return 1
+    fi
+
+    local chat_id="${CHAT_ID%%_*}"
+    local topic_id="${CHAT_ID#*_}"
+    if [ "$chat_id" = "$CHAT_ID" ]; then
+      topic_id=""
+    fi
+
+    local caption="$1"
+    local file_path="$2"
+    local reply_markup="${3:-}"
+    local escaped_caption="$caption"
+
+    if [ -z "$file_path" ] || [ ! -f "$file_path" ]; then
+      local payload
+      if [ -n "$topic_id" ]; then
+        payload=$(jq -nc \
+          --arg chat_id "$chat_id" \
+          --arg topic_id "$topic_id" \
+          --arg text "$escaped_caption" \
+          '{chat_id: ($chat_id | tonumber? // $chat_id), message_thread_id: ($topic_id | tonumber? // $topic_id), parse_mode: "HTML", text: $text}')
+      else
+        payload=$(jq -nc \
+          --arg chat_id "$chat_id" \
+          --arg text "$escaped_caption" \
+          '{chat_id: ($chat_id | tonumber? // $chat_id), parse_mode: "HTML", text: $text}')
+      fi
+
+      send_with_retry "message" "Сообщение успешно отправлено в Telegram" "Ошибка отправки в Telegram" "$payload"
+      return $?
+    else
+      local max_size=$((49 * 1024 * 1024))
+      local archive_size=$(wc -c <"$file_path")
+
+      if [ "$archive_size" -le "$max_size" ]; then
+        log "Отправка архива: $file_path"
+
+        if send_with_retry "document" "Сообщение успешно отправлено в Telegram" "Ошибка отправки в Telegram" "$chat_id" "$file_path" "$escaped_caption" "$topic_id" "$reply_markup"; then
           return 0
-        fi
-        cutoff=$(($(date +%s) - retain_days * 86400))
-        i=1
-        while [ "$i" -le "${count:-0}" ]; do
-          node="($xpath)[$i]"
-          entry=$(xmllint --nonet --xpath "concat($node/*[local-name()='href' and namespace-uri()='DAV:'], '|', $node/*[local-name()='propstat' and namespace-uri()='DAV:'][contains(*[local-name()='status' and namespace-uri()='DAV:'], ' 200 ')]/*[local-name()='prop' and namespace-uri()='DAV:']/*[local-name()='getlastmodified' and namespace-uri()='DAV:'])" "$listing" 2>/dev/null)
-          i=$((i + 1))
-          href=${entry%%|*}
-          modified=${entry#*|}
-          name=${href##*/}
-          case "$href" in "$base$name"|"$WD_URL$name") ;; *) continue ;; esac
-          [ "$name" != "$current_file" ] || continue
-          case "$name" in "$DEVICE_ID"_*backup*.tar.gz|"$DEVICE_ID"_*backup*.7z) ;; *) continue ;; esac
-          case "$name" in *[!A-Za-z0-9._-]*) continue ;; esac
-          [ -n "$modified" ] || continue
-          modified_epoch=$(LC_ALL=C date -u -d "$modified" +%s 2>/dev/null) ||
-            modified_epoch=$(LC_ALL=C date -u -D '%a, %d %b %Y %H:%M:%S GMT' -d "$modified" +%s 2>/dev/null) ||
-            { error "Не удалось определить дату архива WebDAV: $name"; continue; }
-          if [ -n "$modified_epoch" ] && [ "$modified_epoch" -le "$cutoff" ]; then
-            code=$(curl "$@" -X DELETE -o /dev/null -w '%{http_code}' "$WD_URL$name") || code=000
-            case "$code" in 200|202|204) log "Удалён старый архив WebDAV: $name" ;; *) error "Не удалось удалить архив WebDAV: $name (HTTP $code)" ;; esac
-          fi
-        done
-        rm -f "$listing"
-      }
-
-      send_with_retry() {
-        local request_type="$1"
-        local success_message="$2"
-        local error_prefix="$3"
-        shift 3
-        local retry_count=0
-        local max_retries=3
-        local retry_delay=5
-        local response
-        local response_body
-        local result
-
-        while [ $retry_count -lt $max_retries ]; do
-          result=$(execute_telegram_request "$request_type" "$@")
-          response="${result%%|*}"
-          response_body="${result##*|}"
-
-          if [ "$response" = "200" ] && echo "$response_body" | grep -q '"ok":true'; then
-            if [ -n "$success_message" ]; then
-              success "$success_message"
-            fi
-            return 0
-          else
-            if [ -z "$response_body" ]; then
-              error "${error_prefix}: пустой ответ сервера (HTTP ${response:-000})"
-            else
-              error "${error_prefix} (HTTP $response). Ответ сервера: $response_body"
-            fi
-            retry_count=$((retry_count + 1))
-            if [ $retry_count -lt $max_retries ]; then
-              log "Повторная попытка отправки... (попытка $retry_count из $max_retries)"
-              sleep $retry_delay
-            fi
-          fi
-        done
-        error "Все попытки отправки исчерпаны ($max_retries из $max_retries)"
-        return 1
-      }
-
-      send_to_telegram() {
-        if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
-          log "Токен бота или ID чата не заданы. Отправка в Telegram пропущена."
-          return 0
-        fi
-
-        local chat_id="${CHAT_ID%%_*}"
-        local topic_id="${CHAT_ID#*_}"
-        if [ "$chat_id" = "$CHAT_ID" ]; then
-          topic_id=""
-        fi
-
-        local caption="$1"
-        local file_path="$2"
-        local reply_markup="${3:-}"
-        local escaped_caption="$caption"
-
-        if [ -z "$file_path" ] || [ ! -f "$file_path" ]; then
-          local payload
-          if [ -n "$topic_id" ]; then
-            payload=$(printf '{"chat_id":%s,"message_thread_id":%s,"parse_mode":"HTML","text":"%s"}' \
-              "$chat_id" "$topic_id" "$escaped_caption")
-          else
-            payload=$(printf '{"chat_id":%s,"parse_mode":"HTML","text":"%s"}' \
-              "$chat_id" "$escaped_caption")
-          fi
-
-          send_with_retry "message" "Сообщение успешно отправлено в Telegram" "Ошибка отправки в Telegram" "$payload"
-          return $?
         else
-          local max_size=$((49 * 1024 * 1024))
-          local archive_size=$(wc -c <"$file_path")
-
-          if [ "$archive_size" -le "$max_size" ]; then
-            log "Отправка архива: $file_path"
-            
-            if send_with_retry "document" "Сообщение успешно отправлено в Telegram" "Ошибка отправки в Telegram" "$chat_id" "$file_path" "$escaped_caption" "$topic_id" "$reply_markup"; then
-              return 0
-            else
-              return 1
-            fi
-          else
-            package_check "coreutils-split"
-            log "Архив превышает 49МБ, разбиваем на части..."
-            split -b "$max_size" -d --numeric-suffixes=001 --suffix-length=3 "$file_path" "${file_path}."
-
-            local part_files=""
-            local part_number=1
-            for part_file in "${file_path}."*; do
-              if [[ "$part_file" =~ \.[0-9]{3}$ ]]; then
-                part_files="$part_files $part_file"
-              fi
-            done
-            local total_parts=$(echo "$part_files" | wc -w)
-
-            cleanup_parts() {
-              for part in $part_files; do
-                [ -f "$part" ] && rm -f "$part"
-              done
-            }
-
-            for part_file in $part_files; do
-              local part_caption="$EMOJI_PART Часть $part_number из $total_parts"$'\n\n'"$escaped_caption"
-              log "Отправка части: $part_file"
-              if send_with_retry "document" "" "Ошибка отправки части $part_file" "$chat_id" "$part_file" "$part_caption" "$topic_id" "$reply_markup"; then
-                rm -f "$part_file"
-              else
-                cleanup_parts
-                return 1
-              fi
-              part_number=$((part_number + 1))
-            done
-            return 0
-          fi
-        fi
-      }
-
-      get_drive_path() {
-        local selected_drive="$1"
-        local date="$2"
-        local device_uuid=""
-        local subfolder=""
-        local rel_path="$date"
-        local ndmc_path=""
-
-        if [ "$selected_drive" = "/storage" ]; then
-          ndmc_path="storage:$rel_path"
-        elif [ "$selected_drive" = "/tmp" ]; then
-          ndmc_path="temp:/$rel_path"
-        else
-          device_uuid=$(echo "$selected_drive" | awk -F'/' '{print $4}')
-          if [ "${selected_drive#*/tmp/mnt/$device_uuid/}" != "$selected_drive" ]; then
-            subfolder="${selected_drive#*/tmp/mnt/$device_uuid/}"
-            subfolder="${subfolder%/}"
-          fi
-          if [ -n "$subfolder" ]; then
-            rel_path="$subfolder/$date"
-          fi
-          ndmc_path="$device_uuid:$rel_path"
-        fi
-        echo "$ndmc_path|$rel_path"
-      }
-
-      backup_item() {
-        local item_name="$1"
-        local result=1
-        shift
-        if [ -n "$SELECTED_DRIVE" ]; then
-          log "Бэкап $item_name..."
-          if "$@"; then
-            success "$item_name сохранён"
-            result=0
-          fi
-        fi
-        items="$items $item_name"
-        statuses="$statuses $result"
-      }
-
-      backup_rci_file() {
-        local source="$1"
-        local filename="${DEVICE_ID}_${FW_VERSION}_$2"
-        local paths_out=$(get_drive_path "$SELECTED_DRIVE" "$date")
-        local ndmc_path="${paths_out%%|*}"
-        local backup_file="$ndmc_path/$filename"
-        rci_parse "copy $source $backup_file" "Ошибка при сохранении $filename"
-      }
-
-      backup_entware() {
-        local item_name="Entware"
-        package_check "tar"
-        local backup_file="$SELECTED_DRIVE/$date/$(get_architecture)_$item_name.tar.gz"
-        local exclude_args="--exclude=$date"
-        local exclude_list="$ENTWARE_EXCLUDE"
-        local pattern tar_output
-
-        for pattern in $exclude_list; do
-          pattern=$(echo "$pattern" | sed 's:^/opt/::; s:^/*::')
-          [ -n "$pattern" ] && exclude_args="$exclude_args --exclude=./$pattern"
-        done
-
-        if tar_output=$(tar cvzf "$backup_file" -C /opt $exclude_args . 2>&1); then
-          return 0
-        fi
-        error "Ошибка при сохранении $item_name"
-        printf '%s\n' "$tar_output" | tail -n 2
-        return 1
-      }
-
-      backup_wg_private_key() {
-        local item_name="WireGuard-Private-Key"
-        package_check "wireguard-tools"
-        local backup_file="$SELECTED_DRIVE/$date/$item_name.txt"
-        if wg show all private-key >"$backup_file"; then
-          return 0
-        fi
-        error "Ошибка при сохранении $item_name"
-        return 1
-      }
-
-      backup_audit_log() {
-        backup_rci_file "ndm:/audit-log" "audit-log.txt"
-      }
-
-      create_backup_and_send_report() {
-        local items=""
-        local statuses=""
-        mkdir -p "$SELECTED_DRIVE/$date"
-        local backup_performed=0
-
-        if [ "$BACKUP_ENTWARE" = "true" ]; then
-          backup_item "Entware" backup_entware
-          backup_performed=1
-        fi
-
-        if [ "$BACKUP_STARTUP_CONFIG" = "true" ]; then
-          backup_item "Startup-Config" backup_rci_file "startup-config" "startup-config.txt"
-          backup_performed=1
-        fi
-
-        if [ "$BACKUP_FIRMWARE" = "true" ]; then
-          backup_item "Firmware" backup_rci_file "flash:/firmware" "firmware.bin"
-          backup_performed=1
-        fi
-
-        if [ "$BACKUP_FULL" = "true" ]; then
-          backup_item "Full-Backup" backup_rci_file "flash:/backup" "backup.bin"
-          backup_performed=1
-        fi
-
-        if [ "$BACKUP_AUDIT_LOG" = "true" ]; then
-          backup_item "Audit-Log" backup_audit_log
-          backup_performed=1
-        fi
-
-        if [ "$BACKUP_WG_PRIVATE_KEY" = "true" ]; then
-          backup_item "WireGuard-Private-Key" backup_wg_private_key
-          backup_performed=1
-        fi
-
-        if [ "$backup_performed" -eq 0 ]; then
-          log "Ни один из вариантов бэкапа не выбран"
           return 1
         fi
+      else
+        package_check "coreutils-split"
+        log "Архив превышает 49МБ, разбиваем на части..."
+        split -b "$max_size" -d --numeric-suffixes=001 --suffix-length=3 "$file_path" "${file_path}."
 
-        local archive_path
-        if [ -n "$SELECTED_DRIVE" ] && [ -d "$SELECTED_DRIVE/$date" ]; then
-          cp "$LOG_FILE" "$SELECTED_DRIVE/$date/backup_log.txt"
-          cat >"$SELECTED_DRIVE/$date/backup_meta.info" <<EOF
+        local part_files=""
+        local part_number=1
+        for part_file in "${file_path}."*; do
+          if [[ "$part_file" =~ \.[0-9]{3}$ ]]; then
+            part_files="$part_files $part_file"
+          fi
+        done
+        local total_parts=$(echo "$part_files" | wc -w)
+
+        cleanup_parts() {
+          for part in $part_files; do
+            [ -f "$part" ] && rm -f "$part"
+          done
+        }
+
+        for part_file in $part_files; do
+          local part_caption="$EMOJI_PART Часть $part_number из $total_parts"$'\n\n'"$escaped_caption"
+          log "Отправка части: $part_file"
+          if send_with_retry "document" "" "Ошибка отправки части $part_file" "$chat_id" "$part_file" "$part_caption" "$topic_id" "$reply_markup"; then
+            rm -f "$part_file"
+          else
+            cleanup_parts
+            return 1
+          fi
+          part_number=$((part_number + 1))
+        done
+        return 0
+      fi
+    fi
+  }
+
+  get_drive_path() {
+    local selected_drive="$1"
+    local date="$2"
+    local device_uuid=""
+    local subfolder=""
+    local rel_path="$date"
+    local ndmc_path=""
+
+    if [ "$selected_drive" = "/storage" ]; then
+      ndmc_path="storage:$rel_path"
+    elif [ "$selected_drive" = "/tmp" ]; then
+      ndmc_path="temp:/$rel_path"
+    else
+      device_uuid=$(echo "$selected_drive" | awk -F'/' '{print $4}')
+      if [ "${selected_drive#*/tmp/mnt/$device_uuid/}" != "$selected_drive" ]; then
+        subfolder="${selected_drive#*/tmp/mnt/$device_uuid/}"
+        subfolder="${subfolder%/}"
+      fi
+      if [ -n "$subfolder" ]; then
+        rel_path="$subfolder/$date"
+      fi
+      ndmc_path="$device_uuid:$rel_path"
+    fi
+    printf '%s' "$ndmc_path"
+  }
+
+  backup_item() {
+    local item_name="$1"
+    local result=1
+    shift
+    if [ -n "$SELECTED_DRIVE" ]; then
+      log "Бэкап $item_name..."
+      if "$@"; then
+        success "$item_name сохранён"
+        result=0
+      fi
+    fi
+    items="$items $item_name"
+    statuses="$statuses $result"
+  }
+
+  backup_rci_file() {
+    local source="$1"
+    local filename="${DEVICE_ID}_${FW_VERSION}_$2"
+    local ndmc_path
+    ndmc_path=$(get_drive_path "$SELECTED_DRIVE" "$date")
+    local backup_file="$ndmc_path/$filename"
+    rci_parse "copy $source $backup_file" "Ошибка при сохранении $filename"
+  }
+
+  backup_entware() {
+    local item_name="Entware"
+    package_check "tar"
+    local backup_file="$SELECTED_DRIVE/$date/$(get_architecture)_$item_name.tar.gz"
+    local pattern tar_output
+
+    set -- "--exclude=$date"
+    set -f
+    for pattern in $ENTWARE_EXCLUDE; do
+      pattern=$(printf '%s' "$pattern" | sed 's:^/opt/::; s:^/*::')
+      [ -n "$pattern" ] && set -- "$@" "--exclude=./$pattern"
+    done
+    set +f
+
+    if tar_output=$(tar czf "$backup_file" -C /opt "$@" . 2>&1); then
+      return 0
+    fi
+    error "Ошибка при сохранении $item_name"
+    printf '%s\n' "$tar_output" | tail -n 2
+    return 1
+  }
+
+  backup_wg_private_key() {
+    local item_name="WireGuard-Private-Key"
+    package_check "wireguard-tools"
+    local backup_file="$SELECTED_DRIVE/$date/$item_name.txt"
+    if wg show all private-key >"$backup_file"; then
+      return 0
+    fi
+    error "Ошибка при сохранении $item_name"
+    return 1
+  }
+
+  create_backup_and_send_report() {
+    local items=""
+    local statuses=""
+    mkdir -p "$SELECTED_DRIVE/$date"
+    local backup_performed=0
+
+    if [ "$BACKUP_ENTWARE" = "true" ]; then
+      backup_item "Entware" backup_entware
+      backup_performed=1
+    fi
+
+    if [ "$BACKUP_STARTUP_CONFIG" = "true" ]; then
+      backup_item "Startup-Config" backup_rci_file "startup-config" "startup-config.txt"
+      backup_performed=1
+    fi
+
+    if [ "$BACKUP_FIRMWARE" = "true" ]; then
+      backup_item "Firmware" backup_rci_file "flash:/firmware" "firmware.bin"
+      backup_performed=1
+    fi
+
+    if [ "$BACKUP_FULL" = "true" ]; then
+      backup_item "Full-Backup" backup_rci_file "flash:/backup" "backup.bin"
+      backup_performed=1
+    fi
+
+    if [ "$BACKUP_AUDIT_LOG" = "true" ]; then
+      backup_item "Audit-Log" backup_rci_file "ndm:/audit-log" "audit-log.txt"
+      backup_performed=1
+    fi
+
+    if [ "$BACKUP_WG_PRIVATE_KEY" = "true" ]; then
+      backup_item "WireGuard-Private-Key" backup_wg_private_key
+      backup_performed=1
+    fi
+
+    if [ "$backup_performed" -eq 0 ]; then
+      log "Ни один из вариантов бэкапа не выбран"
+      return 1
+    fi
+
+    local archive_path
+    if [ -n "$SELECTED_DRIVE" ] && [ -d "$SELECTED_DRIVE/$date" ]; then
+      cp "$LOG_FILE" "$SELECTED_DRIVE/$date/backup_log.txt"
+      cat >"$SELECTED_DRIVE/$date/backup_meta.info" <<EOF
 SCRIPT_VERSION="$SCRIPT_VERSION"
 DEVICE="$DEVICE"
 DEVICE_ID="$DEVICE_ID"
@@ -784,166 +876,168 @@ FW_VERSION_TITLE="$FW_VERSION_TITLE"
 DATE="$datetime"
 UPLOAD_METHOD="$UPLOAD_METHOD"
 EOF
-          if [ -n "$ARCHIVE_PASSWORD" ]; then
-            package_check "7-zip"
-            archive_path="$SELECTED_DRIVE/${DEVICE_ID}_${FW_VERSION}_$date.7z"
-            log "Создание архива с паролем..."
-            7zz a -t7z -mx=1 -mmt=1 -p"$ARCHIVE_PASSWORD" "$archive_path" "$SELECTED_DRIVE/$date"
-          else
-            archive_path="$SELECTED_DRIVE/${DEVICE_ID}_${FW_VERSION}_$date.tar.gz"
-            log "Создание архива..."
-            tar -czf "$archive_path" -C "$SELECTED_DRIVE" "$date"
-          fi
-          if [ $? -ne 0 ]; then
-            error "Ошибка при создании архива"
-            send_to_telegram "Ошибка при создании архива" "$LOG_FILE"
-            rm -rf "$archive_path"
-            return 1
-          fi
-          success "Архив создан"
-        else
-          error "Невозможно создать архив: папка с бэкапами не найдена."
-          if has_upload_method "Telegram"; then
-            send_to_telegram "$EMOJI_FAIL Невозможно создать архив: папка с бэкапами не найдена." ""
-          fi
-          return 1
-        fi
-
-        local archive_size=$(wc -c <"$archive_path" | awk '{if ($1 >= 1048576) printf "%.1fМБ", $1/1048576; else if ($1 >= 1024) printf "%.1fКБ", $1/1024; else printf "%dБ", $1}')
-        local _dev _fw
-        _dev=$(escape_html "$DEVICE ($DEVICE_ID)")
-        _fw=$(escape_html "$FW_VERSION_TITLE")
-        local report_datetime=$(printf '%s' "$datetime" | sed 's/_/ /; s/-\([0-9][0-9]\)$/:\1/')
-        local report="$EMOJI_BACKUP Бэкап: $_dev"$'\n'"$EMOJI_VERSION Версия: $_fw"$'\n'"$EMOJI_SIZE Размер: $archive_size"$'\n'"$EMOJI_DATE Дата: $report_datetime"$'\n\n'
-        local i=1
-        for item in $items; do
-          local status_value=$(echo $statuses | cut -d' ' -f$i)
-          if [ "$status_value" -eq 0 ]; then
-            report="$report$EMOJI_OK $item"$'\n'
-          else
-            report="$report$EMOJI_FAIL $item"$'\n'
-          fi
-          i=$((i + 1))
-        done
-        [ -n "$HASHTAG" ] && report="$report"$'\n'"$(escape_html "$HASHTAG")"
-
-        local keyboard
-        keyboard=$(get_release_keyboard)
-        if send_archive_by_method "$report" "$archive_path" "$keyboard"; then
-          if [ "$DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" = "true" ]; then
-            rm -f "$archive_path"
-            log "Локальный архив удалён после отправки"
-          else
-            success "Локальный архив сохранён: $archive_path"
-          fi
-        else
-          if [ "$DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" = "true" ]; then
-            rm -f "$archive_path"
-            error "Отправка не удалась, архив удалён: $archive_path"
-          else
-            error "Отправка не удалась, архив сохранён: $archive_path"
-          fi
-        fi
-      }
-
-      delete_temp_folder() {
-        rm -rf "$SELECTED_DRIVE/$date"
-      }
-
-      selected_drive_available() {
-        local selected_drive="$1"
-        local drive_name="$2"
-
-        [ -n "$drive_name" ] && [ -d "$selected_drive" ] || return 1
-
-        rci_request "ls" 2>/dev/null | jq -e --arg drive "$drive_name:" '
-          .entry[$drive] as $entry
-          | $entry != null
-            and ($entry.mounted // "yes") == "yes"
-        ' >/dev/null 2>&1
-      }
-
-      main() {
-        local drive_path drive_name drive_error
-
-        clean_log "$LOG_FILE"
-        check_rci_token || return 1
-        get_device_info
-        log "Запуск скрипта для расписания $SCHEDULE"
-
-        if [ -z "$SELECTED_DRIVE" ]; then
-          drive_error="Накопитель для создания бэкапа не выбран"
-          error "$drive_error"
-          if has_upload_method "Telegram"; then
-            send_to_telegram "$EMOJI_FAIL $drive_error" ""
-          fi
-          return 1
-        fi
-
-        drive_path=$(get_drive_path "$SELECTED_DRIVE" "$date")
-        drive_name=${drive_path%%:*}
-        if [ -z "$drive_name" ]; then
-          drive_name=${SELECTED_DRIVE#/}
-          drive_name=${drive_name%%/*}
-        fi
-        if ! selected_drive_available "$SELECTED_DRIVE" "$drive_name"; then
-          drive_error="Выбранный накопитель $drive_name не подключён"
-          error "$drive_error"
-          if has_upload_method "Telegram"; then
-            send_to_telegram "$EMOJI_FAIL $drive_error" ""
-          fi
-          return 1
-        fi
-
-        if [ "$DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" != "true" ]; then
-          cleanup_old_archives
-        fi
-        create_backup_and_send_report
-        delete_temp_folder
-        log "Скрипт завершил работу"
-      }
-
-      version_to_number() {
-        local ver="$1"
-        local a b c d
-        set -- $(printf '%s' "$ver" | sed 's/[^0-9]/ /g')
-        a=${1:-0}; b=${2:-0}; c=${3:-0}; d=${4:-0}
-        printf '%d' "$(( (a * 16777216) + (b * 65536) + (c * 256) + d ))"
-      }
-
-      is_update_available() {
-        if [ -z "$SCRIPT_VERSION" ] || [ -z "$REMOTE_VERSION" ]; then
-          return 1
-        fi
-        local local_num remote_num
-        local_num=$(version_to_number "$SCRIPT_VERSION")
-        remote_num=$(version_to_number "$REMOTE_VERSION")
-        [ "$remote_num" -gt "$local_num" ]
-      }
-
-      get_release_keyboard() {
-        if ! is_update_available; then
-          return
-        fi
-        printf '{"inline_keyboard":[[{"text":"Поставить звезду","icon_custom_emoji_id":"5258185631355378853","url":"%s"}],[{"text":"Новая версия %s","icon_custom_emoji_id":"5424818078833715060","style":"primary","url":"%s/%s"}]]}' "$PROJECT_URL" "$REMOTE_VERSION" "$RELEASE_NOTES" "$REMOTE_VERSION"
-      }
-
-      check_update() {
-        if [ "$AUTO_UPDATE" != "true" ]; then
-          return 0
-        fi
-        if is_update_available; then
-          log "Доступна новая версия: $REMOTE_VERSION. Обновляемся..."
-          exec keensnap "script_update" "silent"
-        fi
-      }
-
-      main "$SCHEDULE" || exit 1
-      check_update
+      if [ -n "$ARCHIVE_PASSWORD" ]; then
+        package_check "7-zip"
+        archive_path="$SELECTED_DRIVE/${DEVICE_ID}_${FW_VERSION}_$date.7z"
+        log "Создание архива с паролем..."
+        7zz a -t7z -mx=1 -mmt=1 -p"$ARCHIVE_PASSWORD" "$archive_path" "$SELECTED_DRIVE/$date"
+      else
+        archive_path="$SELECTED_DRIVE/${DEVICE_ID}_${FW_VERSION}_$date.tar.gz"
+        log "Создание архива..."
+        tar -czf "$archive_path" -C "$SELECTED_DRIVE" "$date"
+      fi
+      if [ $? -ne 0 ]; then
+        error "Ошибка при создании архива"
+        notify_telegram_error "$EMOJI_FAIL Ошибка при создании архива" "$LOG_FILE"
+        rm -rf "$archive_path"
+        return 1
+      fi
+      success "Архив создан"
+    else
+      error "Невозможно создать архив: папка с бэкапами не найдена."
+      notify_telegram_error "$EMOJI_FAIL Невозможно создать архив: папка с бэкапами не найдена."
+      return 1
     fi
-    ;;
-  *)
+
+    local archive_size=$(wc -c <"$archive_path" | awk '{if ($1 >= 1048576) printf "%.1fМБ", $1/1048576; else if ($1 >= 1024) printf "%.1fКБ", $1/1024; else printf "%dБ", $1}')
+    local _dev _fw
+    _dev=$(escape_html "$DEVICE ($DEVICE_ID)")
+    _fw=$(escape_html "$FW_VERSION_TITLE")
+    local report_datetime=$(printf '%s' "$datetime" | sed 's/_/ /; s/-\([0-9][0-9]\)$/:\1/')
+    local report="$EMOJI_BACKUP Бэкап: $_dev"$'\n'"$EMOJI_VERSION Версия: $_fw"$'\n'"$EMOJI_SIZE Размер: $archive_size"$'\n'"$EMOJI_DATE Дата: $report_datetime"$'\n\n'
+    local i=1
+    for item in $items; do
+      local status_value=$(echo $statuses | cut -d' ' -f$i)
+      if [ "$status_value" -eq 0 ]; then
+        report="$report$EMOJI_OK $item"$'\n'
+      else
+        report="$report$EMOJI_FAIL $item"$'\n'
+      fi
+      i=$((i + 1))
+    done
+    [ -n "$HASHTAG" ] && report="$report"$'\n'"$(escape_html "$HASHTAG")"
+
+    local keyboard methods
+    methods=$(normalize_upload_methods "$UPLOAD_METHOD")
+    if [ -z "$methods" ]; then
+      log "UPLOAD_METHOD не задан, отправка пропущена"
+      success "Локальный архив сохранён: $archive_path"
+      return 0
+    fi
+
+    keyboard=$(get_release_keyboard)
+    if send_archive_by_method "$report" "$archive_path" "$keyboard"; then
+      if [ "$DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" = "true" ]; then
+        rm -f "$archive_path"
+        log "Локальный архив удалён после отправки"
+      else
+        success "Локальный архив сохранён: $archive_path"
+      fi
+    else
+      error "Отправка не удалась, архив сохранён: $archive_path"
+      return 1
+    fi
+  }
+
+  delete_temp_folder() {
+    rm -rf "$SELECTED_DRIVE/$date"
+  }
+
+  selected_drive_available() {
+    local selected_drive="$1"
+    local drive_name="$2"
+
+    [ -n "$drive_name" ] && [ -d "$selected_drive" ] || return 1
+
+    rci_request "ls" 2>/dev/null | jq -e --arg drive "$drive_name:" '
+      .entry[$drive] as $entry
+      | $entry != null
+        and ($entry.mounted // "yes") == "yes"
+    ' >/dev/null 2>&1
+  }
+
+  main() {
+    local drive_path drive_name drive_error
+    local backup_rc=0
+
+    [ "$LOG_TRIMMED" -eq 1 ] && log "Лог-файл был обрезан на первые 100 строк."
+    check_rci_token || return 1
+    get_device_info
+    log "Запуск скрипта для расписания $SCHEDULE"
+
+    if [ -z "$SELECTED_DRIVE" ]; then
+      drive_error="Накопитель для создания бэкапа не выбран"
+      error "$drive_error"
+      notify_telegram_error "$EMOJI_FAIL $drive_error"
+      return 1
+    fi
+
+    drive_path=$(get_drive_path "$SELECTED_DRIVE" "$date")
+    drive_name=${drive_path%%:*}
+    if [ -z "$drive_name" ]; then
+      drive_name=${SELECTED_DRIVE#/}
+      drive_name=${drive_name%%/*}
+    fi
+    if ! selected_drive_available "$SELECTED_DRIVE" "$drive_name"; then
+      drive_error="Выбранный накопитель $drive_name не подключён"
+      error "$drive_error"
+      notify_telegram_error "$EMOJI_FAIL $drive_error"
+      return 1
+    fi
+
+    if [ "$DELETE_LOCAL_ARCHIVE_AFTER_BACKUP" != "true" ]; then
+      cleanup_old_archives
+    fi
+    create_backup_and_send_report || backup_rc=$?
+    delete_temp_folder
+    log "Скрипт завершил работу"
+    return "$backup_rc"
+  }
+
+  version_to_number() {
+    local ver="$1"
+    local a b c d
+    set -- $(printf '%s' "$ver" | sed 's/[^0-9]/ /g')
+    a=${1:-0}; b=${2:-0}; c=${3:-0}; d=${4:-0}
+    printf '%d' "$(( (a * 16777216) + (b * 65536) + (c * 256) + d ))"
+  }
+
+  is_update_available() {
+    if [ -z "$SCRIPT_VERSION" ] || [ -z "$REMOTE_VERSION" ]; then
+      return 1
+    fi
+    local local_num remote_num
+    local_num=$(version_to_number "$SCRIPT_VERSION")
+    remote_num=$(version_to_number "$REMOTE_VERSION")
+    [ "$remote_num" -gt "$local_num" ]
+  }
+
+  get_release_keyboard() {
+    if ! is_update_available; then
+      return
+    fi
+    printf '{"inline_keyboard":[[{"text":"Поставить звезду","icon_custom_emoji_id":"5258185631355378853","url":"%s"}],[{"text":"Новая версия %s","icon_custom_emoji_id":"5424818078833715060","style":"primary","url":"%s/%s"}]]}' "$PROJECT_URL" "$REMOTE_VERSION" "$RELEASE_NOTES" "$REMOTE_VERSION"
+  }
+
+  check_update() {
+    if [ "$AUTO_UPDATE" != "true" ]; then
+      return 0
+    fi
+    if is_update_available; then
+      log "Доступна новая версия: $REMOTE_VERSION. Обновляемся..."
+      exec "$KEENSNAP_SCRIPT" "script_update" "silent"
+    fi
+  }
+
+  if main "$SCHEDULE"; then
+    echo 0 >"$EXIT_CODE_FILE"
+    check_update
+  else
+    echo 1 >"$EXIT_CODE_FILE"
     exit 1
-    ;;
-  esac
+  fi
 ) 2>&1 | tee -a "$LOG_FILE"
+
+rc=$(cat "$EXIT_CODE_FILE" 2>/dev/null)
+rm -f "$EXIT_CODE_FILE"
+exit "${rc:-1}"
